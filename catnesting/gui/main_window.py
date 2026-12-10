@@ -1,0 +1,1822 @@
+"""Главное окно CatNesting: файлы, позиции, настройки листа, раскладка и просмотр."""
+from __future__ import annotations
+
+import os
+import sys
+import traceback
+
+from PySide6.QtCore import QSettings, QSize, QStandardPaths, Qt, QThread, Signal
+from PySide6.QtGui import QAction, QBrush, QFont, QIcon, QKeySequence, QShortcut
+from PySide6.QtWidgets import (QSizePolicy, QToolButton, QApplication, QCheckBox, QComboBox, QDialog,
+                               QDialogButtonBox, QDoubleSpinBox, QFileDialog, QGridLayout, QInputDialog, QMenu,
+                               QFormLayout, QGroupBox, QHBoxLayout, QHeaderView,
+                               QLabel, QListWidget, QListWidgetItem, QMainWindow,
+                               QMessageBox, QProgressBar, QPushButton,
+                               QScrollArea, QSpinBox, QSplitter, QTableWidget,
+                               QTableWidgetItem, QTextEdit, QToolBar,
+                               QVBoxLayout, QWidget)
+
+from .. import APP_NAME, __version__
+from ..core.materials import Library, Material, default_library
+from ..core.model import ImportOptions
+from ..core.project import Project, SheetSettings
+from ..importer import read_drawing
+from ..core.numbering import assign_numbers
+from ..nesting.engine import compute_stats, nest, nest_kits, verify_result
+from .canvas import Canvas
+from .i18n import T, retranslate, set_lang
+from .theme import apply_theme, history_icon
+
+THEME_NAMES = {"auto": "авто", "dark": "тёмная", "light": "светлая"}
+THEME_ORDER = ["auto", "dark", "light"]
+
+TEXTS = {
+    "roast": {
+        "add_files": "Захреначь ещё!", "add_folder": "Захреначь папку!",
+        "rm_file": "Выкинь файл", "rm_pos": "Выкинь позицию", "clear": "Всё под нож!",
+        "open_proj": "Открыть проект", "save_proj": "Сохранить проект",
+        "all_on": "Все в бой", "all_off": "Все по домам",
+        "run": "▶  ХРЕНАЧЬ РАСКЛАДКУ!", "run_tb": "▶ Хреначь раскладку!", "busy": "Хреначу…",
+        "stop": "Хватит!", "stop_tb": "Хватит!",
+        "dxf": "Слить в DXF", "svg": "Слить в SVG",
+        "files_title": "Что будем кромсать", "parts_title": "Жертвы раскроя",
+        "drop_hint": "⇩  Бросай сюда DXF/SVG или целую папку — не стесняйся",
+        "status_start": "Кидай файлы DXF/SVG или папку — прямо в окно, не стесняйся",
+        "status_run": "Хреначу раскладку…", "status_done": "Готово. Больше в лист не влезет.",
+        "status_added": "Захреначено файлов: {n}",
+        "no_parts": "Нечего хреначить: добавь файлы и проверь галочки и количество.",
+        "pick_file": "Сначала ткни в файл в списке.", "pick_pos": "Сначала ткни в позицию в таблице.",
+        "no_result": "Сначала нахреначь раскладку, потом сливай.",
+        "saved": "Готово, унесло:",
+        "tone": "Тон: прожарка",
+    },
+    "normal": {
+        "add_files": "Добавить файлы", "add_folder": "Добавить папку",
+        "rm_file": "Удалить файл", "rm_pos": "Удалить позицию", "clear": "Очистить список",
+        "open_proj": "Открыть проект", "save_proj": "Сохранить проект",
+        "all_on": "Все вкл.", "all_off": "Все выкл.",
+        "run": "▶  ЗАПУСТИТЬ РАСКЛАДКУ", "run_tb": "▶ Запустить раскладку", "busy": "Идёт расчёт…",
+        "stop": "Стоп", "stop_tb": "Остановить",
+        "dxf": "Сохранить DXF", "svg": "Сохранить SVG",
+        "files_title": "Файлы", "parts_title": "Позиции деталей",
+        "drop_hint": "⇩  Перетащите сюда файлы DXF/SVG или целую папку из Проводника",
+        "status_start": "Добавьте файлы DXF/SVG или папку с ними (можно перетащить в окно)",
+        "status_run": "Раскладка…", "status_done": "Раскладка готова",
+        "status_added": "Добавлено файлов: {n}",
+        "no_parts": "Нет деталей для раскладки: добавьте файлы и проверьте галочки и количество.",
+        "pick_file": "Выберите файл в списке «Файлы».", "pick_pos": "Выберите позицию в таблице.",
+        "no_result": "Сначала выполните раскладку.",
+        "saved": "Сохранено:",
+        "tone": "Тон: деловой",
+    },
+}
+
+
+def app_icon():
+    """Иконка приложения (кот) из встроенных данных."""
+    import base64
+    from PySide6.QtGui import QIcon, QPixmap
+    from .icon_data import PNG_B64
+    pm = QPixmap()
+    pm.loadFromData(base64.b64decode(PNG_B64))
+    return QIcon(pm)
+
+
+def roast_verdict(util: float) -> str:
+    if util >= 85:
+        return "Красавчик: станок будет доволен."
+    if util >= 70:
+        return "Нормально, но можно хреначить жёстче."
+    return "Слабовато, листы плачут. Разреши вращение, сними текстуру или добавь вариантов."
+
+
+COL_ON, COL_NUM, COL_NAME, COL_QTY, COL_SIZE, COL_ROT, COL_GRAIN = range(7)
+ROTATIONS = ["Нет", "0°/180°", "Кратно 90°", "Свободно"]
+ACCURACY = [("Быстро (6 мм)", 6.0), ("Нормально (4 мм)", 4.0), ("Точно (2,5 мм)", 2.5)]
+
+
+class LayersDialog(QDialog):
+    def __init__(self, name: str, layers: dict[str, int], parent=None):
+        super().__init__(parent)
+        self.setWindowTitle(f"Слои: {name}")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("В файле несколько слоёв. Отметьте слои с деталями\n"
+                             "(размерные линии, рамки и т.п. можно отключить):"))
+        self.lst = QListWidget()
+        for lname, cnt in sorted(layers.items()):
+            it = QListWidgetItem(f"{lname}  ({cnt} объектов)")
+            it.setData(Qt.UserRole, lname)
+            it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            it.setCheckState(Qt.Checked)
+            self.lst.addItem(it)
+        lay.addWidget(self.lst)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def selected(self) -> set[str]:
+        return {self.lst.item(i).data(Qt.UserRole) for i in range(self.lst.count())
+                if self.lst.item(i).checkState() == Qt.Checked}
+
+
+class NestWorker(QThread):
+    """Считает раскладки для списка заданий — по одному заданию на материал.
+    job = {"name", "groups", "settings", "fixed", "locked"}; результат — {материал: [варианты]}."""
+    progress = Signal(float, str)
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, jobs: list[dict]):
+        super().__init__()
+        self.jobs = jobs
+        self.kits_used: dict[str, int] = {}
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            out = {}
+            n = len(self.jobs)
+            cn = lambda: self._cancel  # noqa: E731
+            for i, job in enumerate(self.jobs):
+                pref = f"[{job['name']}] " if n > 1 else ""
+                cb = lambda f, m, i=i, pref=pref: self.progress.emit((i + f) / n, pref + m)  # noqa: E731
+                st = job["settings"]
+                if st.kit_mode:
+                    results, k = nest_kits(job["groups"], st, st.kits, cb, cn, job["fixed"], job["locked"])
+                    self.kits_used[job["name"]] = k
+                else:
+                    results = nest(job["groups"], st, cb, cn, job["fixed"], job["locked"])
+                results[0].verify          # проверка лучшего варианта считается здесь, в фоне; остальных — при открытии
+                out[job["name"]] = results
+            self.done.emit(out)
+        except InterruptedError:
+            self.failed.emit("")
+        except Exception:  # noqa: BLE001
+            self.failed.emit(traceback.format_exc())
+
+
+def _dspin(lo, hi, val, dec=1, step=1.0, suffix=" мм"):
+    s = QDoubleSpinBox()
+    s.setRange(lo, hi)
+    s.setDecimals(dec)
+    s.setSingleStep(step)
+    s.setValue(val)
+    s.setSuffix(suffix)
+    s.setGroupSeparatorShown(False)
+    return s
+
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} {__version__}")
+        self.setWindowIcon(app_icon())
+        self.resize(1500, 900)
+        self.project = Project()
+        self.entries: list = []
+        self.mresults: dict[str, list] = {}       # раскладки по материалам
+        self.mvariant: dict[str, int] = {}
+        self.view_mat = ""                        # материал, раскладка которого показана
+        self._look_cache: dict = {}
+        self._loading_panel = False
+        self._job_only = None
+        self.library = self._load_library()
+        first = self.library.first()
+        self.cur_mat = first.name if first else ""
+        self.project.default_material = self.cur_mat
+        self._collapsed: set[str] = set()
+        self._row_entry: list = []
+        self._entry_row: dict = {}
+        self.worker: NestWorker | None = None
+        self._busy = False
+        try:
+            r = QSettings("CatNesting", "CatNesting").value("roast", True)
+            self.roast = str(r).lower() in ("1", "true", "yes")
+        except Exception:  # noqa: BLE001
+            self.roast = True
+
+        try:
+            self.theme_mode = str(QSettings("CatNesting", "CatNesting").value("theme", "auto"))
+        except Exception:  # noqa: BLE001
+            self.theme_mode = "auto"
+        if self.theme_mode not in THEME_ORDER:
+            self.theme_mode = "auto"
+        try:
+            self.lang = "en" if str(QSettings("CatNesting", "CatNesting").value("lang", "ru")) == "en" else "ru"
+        except Exception:  # noqa: BLE001
+            self.lang = "ru"
+        set_lang(self.lang)
+        self._proj_path = None
+        self._build_toolbar()
+        split = QSplitter()
+        split.setHandleWidth(12)
+        split.setContentsMargins(12, 8, 12, 4)
+        self.left = self._build_left()
+        split.addWidget(self.left)
+        split.addWidget(self._build_center())
+        self.right = self._build_right()
+        split.addWidget(self.right)
+        split.setStretchFactor(0, 0)
+        split.setStretchFactor(1, 1)
+        split.setStretchFactor(2, 0)
+        split.setSizes([760, 650, 330])
+        self.setCentralWidget(split)
+        # Принимает файлы всё окно; дочерние виджеты пропускают их наверх
+        self.setAcceptDrops(True)
+        for wdg in (self.canvas, self.canvas.viewport(), self.table, self.table.viewport(),
+                    self.file_list, self.file_list.viewport(), self.report, self.report.viewport()):
+            wdg.setAcceptDrops(False)
+        self.progress = QProgressBar()
+        self.progress.setMaximumWidth(260)
+        self.progress.setVisible(False)
+        self.statusBar().addPermanentWidget(self.progress)
+        self._build_menu()
+        for w in (self.act_add, self.act_folder, self.act_run, self.act_cancel, self.act_dxf, self.act_svg, self.act_tone,
+                  self.act_theme, self.act_clear, self.b_add, self.b_folder, self.b_rmfile, self.b_rmpos, self.b_clear,
+                  self.b_on, self.b_off, self.lbl_files, self.lbl_parts, self.btn_stop, self.btn_run):
+            w._noi18n = True                    # их текст задаёт код (тон «прожарка/деловой», тема)
+        for w in (self.stats, self.total_label, self.cb_variant, self.cb_sheet, self.cb_viewmat, self.cb_curmat,
+                  self.lbl_viewmat):
+            w._noi18n = True                    # динамические тексты не трогаем
+        self._fill_mat_combos()
+        self.refresh_all()
+        self._apply_theme()
+        self._apply_texts()
+        self._apply_lang()
+        self.statusBar().showMessage(self.tx("status_start"))
+
+    # ------------------------------------------------------------ материалы
+    @property
+    def results(self) -> list:
+        return self.mresults.get(self.view_mat, [])
+
+    @staticmethod
+    def _library_path() -> str:
+        d = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation) or os.path.expanduser("~")
+        return os.path.join(d, "materials.json")
+
+    def _load_library(self) -> Library:
+        try:
+            with open(self._library_path(), "r", encoding="utf-8") as f:
+                lib = Library.from_json(f.read())
+            if lib.all():
+                return lib
+        except Exception:  # noqa: BLE001
+            pass
+        return default_library()
+
+    def _save_library(self):
+        try:
+            path = self._library_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(self.library.to_json())
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _mat_of(self, g) -> str:
+        """Материал позиции; если он удалён из библиотеки — материал по умолчанию."""
+        if g.material and self.library.find(g.material) is not None:
+            return g.material
+        return self.cur_mat
+
+    def _groups_of(self, name: str) -> list:
+        return [g for _sf, g in self.entries if self._mat_of(g) == name]
+
+    def _look(self, m: Material):
+        """(плитка-QPixmap, яркость) текстуры материала; кэшируется."""
+        key = (m.texture, m.color, hash(m.image_b64), m.texture_vertical)
+        c = self._look_cache.get(key)
+        if c is None:
+            from ..core.textures import luminance, material_tile
+            from .materials_dialog import tile_pixmap
+            c = (tile_pixmap(m), luminance(material_tile(m.texture, m.color, m.image_b64, m.texture_vertical)))
+            if len(self._look_cache) > 40:
+                self._look_cache.clear()
+            self._look_cache[key] = c
+        return c
+
+    def _apply_sheet_look(self):
+        m = self.library.find(self.view_mat)
+        try:
+            if m is None:
+                self.canvas.set_sheet_look(None)
+            else:
+                self.canvas.set_sheet_look(*self._look(m))
+        except Exception:  # noqa: BLE001
+            self.canvas.set_sheet_look(None)
+
+    def _fill_mat_combos(self):
+        """Список материалов в правой панели (текущий материал) и в строке просмотра раскладки."""
+        names = [m.name for m in self.library.all()]
+        self._loading_panel = True
+        self.cb_curmat.blockSignals(True)
+        self.cb_curmat.clear()
+        for n in names:
+            self.cb_curmat.addItem(n)
+        if self.cur_mat not in names and names:
+            self.cur_mat = names[0]
+            self.project.default_material = self.cur_mat
+        self.cb_curmat.setCurrentText(self.cur_mat)
+        self.cb_curmat.blockSignals(False)
+        self._loading_panel = False
+        self._bind_panel()
+
+    def _bind_panel(self):
+        """Показывает в панели «Лист материала» параметры текущего материала."""
+        m = self.library.find(self.cur_mat)
+        if m is None:
+            return
+        self._loading_panel = True
+        self.sp_w.setValue(m.width)
+        self.sp_h.setValue(m.height)
+        self.sp_count.setValue(m.count)
+        self.sp_margin.setValue(m.margin)
+        self.sp_gap.setValue(m.gap)
+        self.sp_tool.setValue(m.tool_diameter)
+        self.cb_tex.setCurrentIndex(1 if m.texture_vertical else 0)
+        self._loading_panel = False
+
+    def _panel_changed(self, *_a):
+        """Правка параметров листа в панели записывается в текущий материал."""
+        if self._loading_panel:
+            return
+        m = self.library.find(self.cur_mat)
+        if m is None:
+            return
+        m.width, m.height = self.sp_w.value(), self.sp_h.value()
+        m.count, m.margin, m.gap = self.sp_count.value(), self.sp_margin.value(), self.sp_gap.value()
+        m.tool_diameter = self.sp_tool.value()
+        m.texture_vertical = self.cb_tex.currentIndex() == 1
+        self._save_library()
+
+    def _on_curmat(self, _i=0):
+        if self._loading_panel:
+            return
+        name = self.cb_curmat.currentText()
+        if not name or self.library.find(name) is None:
+            return
+        self.cur_mat = name
+        self.project.default_material = name
+        self._bind_panel()
+        self.statusBar().showMessage(T("Новые файлы будут добавляться в материал") + f": {name}")
+
+    def open_materials(self):
+        from .materials_dialog import MaterialsDialog
+        if self._busy:
+            return
+        dlg = MaterialsDialog(self.library, self.cur_mat, self)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self.library = dlg.lib
+        self._look_cache.clear()
+        self._save_library()
+        self._fill_mat_combos()
+        for g in [g for _sf, g in self.entries]:
+            g.material = self._mat_of(g)             # позиции удалённых материалов уходят в текущий
+        gone = [n for n in self.mresults if self.library.find(n) is None]
+        for n in gone:
+            self.mresults.pop(n, None)
+        self._after_results_changed()
+        self.refresh_all()
+
+    def _set_material(self, rows: list[int], name: str):
+        """Переносит выбранные позиции в материал name; раскладки затронутых материалов сбрасываются."""
+        touched = {name}
+        for r in rows:
+            g = self.entries[r][1]
+            touched.add(self._mat_of(g))
+            g.material = name
+        for n in touched:
+            self.mresults.pop(n, None)
+        self._after_results_changed()
+        self.refresh_all()
+
+    def _after_results_changed(self):
+        """Обновляет строку просмотра после того, как набор раскладок изменился."""
+        if not self.mresults:
+            self._clear_results()
+            return
+        if self.view_mat not in self.mresults:
+            self.view_mat = next(iter(self.mresults))
+        self._refresh_view_combo()
+        self._show_material(self.view_mat)
+
+    def _refresh_view_combo(self):
+        self.cb_viewmat.blockSignals(True)
+        self.cb_viewmat.clear()
+        for n in self.mresults:
+            self.cb_viewmat.addItem(n)
+        self.cb_viewmat.setCurrentText(self.view_mat)
+        self.cb_viewmat.blockSignals(False)
+        self.cb_viewmat.setVisible(len(self.mresults) > 0)
+        self.lbl_viewmat.setVisible(len(self.mresults) > 0)
+
+    def _on_viewmat(self, _i=0):
+        n = self.cb_viewmat.currentText()
+        if n and n in self.mresults and n != self.view_mat:
+            self._show_material(n)
+
+    def _show_material(self, name: str):
+        self.view_mat = name
+        res = self.mresults.get(name, [])
+        self.cb_variant.blockSignals(True)
+        self.cb_variant.clear()
+        for k, r in enumerate(res, 1):
+            mark = "  ★ лучший" if k == 1 else ""
+            self.cb_variant.addItem(f"{k}. {r.strategy}: листов {r.stats['sheets']}, "
+                                    f"плотность {r.stats['density']:.0f}%{mark}")
+        self.cb_variant.blockSignals(False)
+        if res:
+            v = min(max(0, self.mvariant.get(name, 0)), len(res) - 1)
+            self.cb_variant.setCurrentIndex(v)
+            self._on_variant(v)
+
+    def _apply_theme(self):
+        colors = apply_theme(QApplication.instance(), self.theme_mode)
+        self.canvas.set_theme_colors(colors["canvas"])
+        self.palette_colors = colors
+        self._refresh_history_icons()
+        self._sync_history()
+        self._tune_selection(colors)
+        self._ok_color, self._bad_color = colors["ok"], colors["bad"]
+        self.act_theme.setText(T(f"Тема: {THEME_NAMES[self.theme_mode]}"))
+        if self.results:
+            self._show_stats(self.results[max(0, self.cb_variant.currentIndex())])
+
+    def _tune_selection(self, colors):
+        """Выделенная строка — спокойная зелёная подложка, а не яркая полоса, сливающаяся с галочками."""
+        from PySide6.QtGui import QColor, QPalette
+        for wdg in (self.table, self.file_list):
+            pal = wdg.palette()
+            for grp in (QPalette.Active, QPalette.Inactive, QPalette.Disabled):
+                pal.setColor(grp, QPalette.Highlight, QColor(colors["sel"]))
+                pal.setColor(grp, QPalette.HighlightedText, QColor(colors["text"]))
+            wdg.setPalette(pal)
+
+    def cycle_theme(self):
+        self.theme_mode = THEME_ORDER[(THEME_ORDER.index(self.theme_mode) + 1) % len(THEME_ORDER)]
+        try:
+            QSettings("CatNesting", "CatNesting").setValue("theme", self.theme_mode)
+        except Exception:  # noqa: BLE001
+            pass
+        self._apply_theme()
+
+    def tx(self, key: str) -> str:
+        return T(TEXTS["roast" if self.roast else "normal"][key])
+
+    def _apply_texts(self):
+        t = self.tx
+        self.act_add.setText(t("add_files"))
+        self.act_folder.setText(t("add_folder"))
+        self.act_run.setText(t("run_tb"))
+        self.act_cancel.setText(t("stop_tb"))
+        self.act_dxf.setText(t("dxf"))
+        self.act_svg.setText(t("svg"))
+        self.act_tone.setText(t("tone"))
+        self.b_add.setText(t("add_files"))
+        self.b_folder.setText(t("add_folder"))
+        self.b_rmfile.setText(t("rm_file"))
+        self.b_rmpos.setText(t("rm_pos"))
+        self.b_clear.setText(t("clear"))
+        self.act_clear.setText(t("clear"))
+        self.b_on.setText(t("all_on"))
+        self.b_off.setText(t("all_off"))
+        self.lbl_files.setText(f"<b>{t('files_title')}</b>")
+        self.lbl_parts.setText(f"<b>{t('parts_title')}</b>")
+        self.btn_stop.setText(t("stop"))
+        self.btn_run.setText(t("busy") if self._busy else t("run"))
+        self.refresh_all()
+        if self.results:
+            self._show_stats(self.results[max(0, self.cb_variant.currentIndex())])
+
+    def toggle_tone(self):
+        self.roast = not self.roast
+        try:
+            QSettings("CatNesting", "CatNesting").setValue("roast", self.roast)
+        except Exception:  # noqa: BLE001
+            pass
+        self._apply_texts()
+
+    # ---------------------------------------------------------------- меню и язык
+    def _build_menu(self):
+        mb = self.menuBar()
+        m = mb.addMenu("Файл")
+        for a in (self.act_open, self.act_save, self.act_saveas):
+            m.addAction(a)
+        m.addSeparator()
+        for a in (self.act_add, self.act_folder, self.act_clear):
+            m.addAction(a)
+        m.addSeparator()
+        m.addAction(self.act_dxf)
+        m.addAction(self.act_svg)
+        m.addSeparator()
+        ex = QAction("Выход", self)
+        ex.triggered.connect(self.close)
+        m.addAction(ex)
+
+        m = mb.addMenu("Правка")
+        m.addAction(self.act_undo)
+        m.addAction(self.act_redo)
+        m.addAction(self.act_rot)
+        a = QAction("Выделить всё", self)
+        a.triggered.connect(lambda: self.canvas.select_all())
+        m.addAction(a)
+        a = QAction("Снять выделение", self)
+        a.triggered.connect(lambda: self.canvas.clear_selection())
+        m.addAction(a)
+
+        m = mb.addMenu("Вид")
+        for a in (self.act_parts, self.act_sheet, self.act_fit, self.act_labels):
+            m.addAction(a)
+
+        m = mb.addMenu("Линии")
+        a = QAction("Линия по линии (привязка)", self)
+        a.triggered.connect(lambda: self.add_guide("pick"))
+        m.addAction(a)
+        a = QAction("Вертикальная линия", self)
+        a.triggered.connect(lambda: self.add_guide("v"))
+        m.addAction(a)
+        a = QAction("Горизонтальная линия", self)
+        a.triggered.connect(lambda: self.add_guide("h"))
+        m.addAction(a)
+        a = QAction("Удалить все линии", self)
+        a.triggered.connect(lambda: self.canvas.clear_guides())
+        m.addAction(a)
+
+        m = mb.addMenu("Материалы")
+        a = QAction("Списки материалов…", self)
+        a.setShortcut("Ctrl+M")
+        a.triggered.connect(self.open_materials)
+        m.addAction(a)
+
+        m = mb.addMenu("Настройки")
+        lm = m.addMenu("Язык")
+        from PySide6.QtGui import QActionGroup
+        grp = QActionGroup(self)
+        self.act_langs = {}
+        for code, name in (("ru", "Русский"), ("en", "English")):
+            a = QAction(name, self)
+            a.setCheckable(True)
+            a.setChecked(self.lang == code)
+            a._noi18n = True
+            a.triggered.connect(lambda _c=False, c=code: self.set_language(c))
+            grp.addAction(a)
+            lm.addAction(a)
+            self.act_langs[code] = a
+        m.addAction(self.act_theme)
+        m.addAction(self.act_tone)
+
+        m = mb.addMenu("Справка")
+        a = QAction("О программе", self)
+        a.triggered.connect(lambda: QMessageBox.information(
+            self, APP_NAME, f"{APP_NAME} {__version__}\n" + T("Раскладка деталей по реальным контурам.")))
+        m.addAction(a)
+
+    def _kit_toggled(self, on: bool):
+        lab = self.sp_count.parentWidget().layout().labelForField(self.sp_count) if self.sp_count.parentWidget() and \
+            hasattr(self.sp_count.parentWidget().layout(), "labelForField") else None
+        if lab is not None:
+            lab._noi18n = True
+            lab.setText(T("Лимит листов (комплекты)") if on else T("Количество листов"))
+        if on:
+            self.statusBar().showMessage(T("Комплект: количество в таблице — деталей в одном комплекте. Задайте лимит листов; "
+                                           "число комплектов программа подберёт по максимальному КИМ."))
+
+    def _sync_history(self):
+        cu, cr = self.canvas.can_undo(), self.canvas.can_redo()
+        for w in (self.act_undo, self.btn_undo):
+            w.setEnabled(cu)
+        for w in (self.act_redo, self.btn_redo):
+            w.setEnabled(cr)
+
+    def _refresh_history_icons(self):
+        color = self.palette_colors["text"] if hasattr(self, "palette_colors") else "#cccccc"
+        self.btn_undo.setIcon(history_icon(False, color))
+        self.btn_redo.setIcon(history_icon(True, color))
+
+    def add_guide(self, orient: str):
+        if not self.canvas.has_sheet():
+            self.statusBar().showMessage(T("Вспомогательные линии рисуются на листе: сначала выполните раскладку."))
+            return
+        if orient == "pick":
+            self.canvas.begin_guide_pick()
+        else:
+            self.canvas.add_guide(orient)
+
+    def set_language(self, lang: str):
+        self.lang = lang
+        set_lang(lang)
+        try:
+            QSettings("CatNesting", "CatNesting").setValue("lang", lang)
+        except Exception:  # noqa: BLE001
+            pass
+        self._apply_theme()
+        self._apply_texts()
+        self._apply_lang()
+
+    def _apply_lang(self):
+        set_lang(self.lang)
+        retranslate(self)
+        for code, a in getattr(self, "act_langs", {}).items():
+            a.setChecked(code == self.lang)
+        if self.results:
+            self._show_stats(self.results[max(0, self.cb_variant.currentIndex())])
+
+    # ---------------------------------------------------------------- панели
+    def _build_toolbar(self):
+        tb = QToolBar("Основная")
+        tb.setObjectName("SideBar")
+        tb.setMovable(False)
+        tb.setFloatable(False)
+        tb.setFixedWidth(318)
+        self.addToolBar(Qt.LeftToolBarArea, tb)
+        self.sidebar = tb
+        brand = QWidget()
+        bl = QHBoxLayout(brand)
+        bl.setContentsMargins(0, 0, 0, 6)
+        logo = QLabel()
+        logo.setPixmap(app_icon().pixmap(40, 40))
+        name = QLabel(APP_NAME)
+        name.setObjectName("Brand")
+        bl.addWidget(logo)
+        bl.addWidget(name, 1)
+        tb.addWidget(brand)
+
+        side = QWidget()
+        grid = QGridLayout(side)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(6)
+        pos = [0, 0]
+        self._side_btns = {}
+
+        def head(text):
+            if pos[1]:
+                pos[0] += 1
+                pos[1] = 0
+            lab = QLabel(text)
+            lab.setObjectName("Head")
+            grid.addWidget(lab, pos[0], 0, 1, 2)
+            pos[0] += 1
+
+        def add(act, full=False):
+            btn = QToolButton()
+            btn.setDefaultAction(act)
+            btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.setMinimumHeight(34)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)          # Пробел должен достаться холсту, а не кнопке
+            if full:
+                if pos[1]:
+                    pos[0] += 1
+                    pos[1] = 0
+                grid.addWidget(btn, pos[0], 0, 1, 2)
+                pos[0] += 1
+            else:
+                grid.addWidget(btn, pos[0], pos[1])
+                pos[1] += 1
+                if pos[1] == 2:
+                    pos[0] += 1
+                    pos[1] = 0
+            self._side_btns[act] = btn
+            return btn
+        head("ФАЙЛЫ")
+        self.act_add = QAction("Добавить файлы", self)
+        self.act_add.setShortcut("Ctrl+I")
+        self.act_add.triggered.connect(self.add_files)
+        add(self.act_add)
+        self.act_folder = QAction("Добавить папку", self)
+        self.act_folder.triggered.connect(self.add_folder)
+        add(self.act_folder)
+        self.act_clear = QAction("Очистить список", self)
+        self.act_clear.triggered.connect(self.clear_all)
+        add(self.act_clear)
+        head("ПРОЕКТ")
+        self.act_open = QAction("Открыть проект", self)
+        self.act_open.setShortcut("Ctrl+O")
+        self.act_open.setToolTip("Открыть сохранённый проект (.catn): файлы, позиции, настройки и раскладка")
+        self.act_open.triggered.connect(self.open_project)
+        add(self.act_open)
+        self.act_save = QAction("Сохранить проект", self)
+        self.act_save.setShortcut("Ctrl+S")
+        self.act_save.setToolTip("Сохранить проект (.catn) целиком, чтобы потом открыть и исправить")
+        self.act_save.triggered.connect(lambda: self.save_project(False))
+        self.act_saveas = QAction("Сохранить как…", self)
+        self.act_saveas.setShortcut("Ctrl+Shift+S")
+        self.act_saveas.triggered.connect(lambda: self.save_project(True))
+        add(self.act_save)
+        head("РАСКЛАДКА")
+        self.act_run = QAction("▶ Запустить раскладку", self)
+        self.act_run.setShortcut("F5")
+        self.act_run.triggered.connect(self.run_nesting)
+        add(self.act_run, True)
+        self.act_cancel = QAction("Остановить", self)
+        self.act_cancel.setEnabled(False)
+        self.act_cancel.triggered.connect(self.cancel_nesting)
+        add(self.act_cancel, True)
+        head("СОХРАНИТЬ")
+        self.act_dxf = QAction("Сохранить DXF", self)
+        self.act_dxf.setEnabled(False)
+        self.act_dxf.setToolTip("Сохранить текущий вариант раскладки в DXF (1:1, мм)")
+        self.act_dxf.triggered.connect(lambda: self._export("dxf"))
+        add(self.act_dxf)
+        self.act_svg = QAction("Сохранить SVG", self)
+        self.act_svg.setEnabled(False)
+        self.act_svg.setToolTip("Сохранить текущий вариант раскладки в SVG (1:1, мм)")
+        self.act_svg.triggered.connect(lambda: self._export("svg"))
+        add(self.act_svg)
+        head("ПРОСМОТР")
+        self.act_parts = QAction("Детали", self)
+        self.act_parts.setCheckable(True)
+        self.act_parts.setChecked(True)
+        self.act_parts.triggered.connect(self.show_parts_view)
+        add(self.act_parts)
+        self.act_sheet = QAction("Раскладка", self)
+        self.act_sheet.setCheckable(True)
+        self.act_sheet.setEnabled(False)
+        self.act_sheet.triggered.connect(self.show_sheet_view)
+        add(self.act_sheet)
+        head("ХОЛСТ")
+        fit = self.act_fit = QAction("Показать всё", self)
+        fit.triggered.connect(lambda: self.canvas.fit_all())
+        add(fit)
+        lab = self.act_labels = QAction("Номера", self)
+        lab.setCheckable(True)
+        lab.setChecked(True)
+        lab.toggled.connect(lambda on: self.canvas.set_labels_visible(on))
+        add(lab)
+        head("ПРАВКА (Пробел — поворот)")
+        self.act_rot = QAction("Повернуть на 90°", self)
+        self.act_rot.setToolTip("Повернуть выбранные детали на 90° (клавиша Пробел). Выбор: щелчок, Shift+щелчок — несколько.\n"
+                                "Ось вращения — в меню правой кнопки мыши.")
+        self.act_rot.triggered.connect(lambda: self.canvas.rotate_selected(90.0))
+        add(self.act_rot)
+        self.act_undo = QAction("Отменить правку", self)
+        self.act_undo.setShortcuts(["Ctrl+Z"])
+        self.act_undo.triggered.connect(lambda: self.canvas.undo())
+        add(self.act_undo)
+        self.act_redo = QAction("Вернуть правку", self)
+        self.act_redo.setShortcuts(["Ctrl+Y", "Ctrl+Shift+Z"])
+        self.act_redo.triggered.connect(lambda: self.canvas.redo())
+        add(self.act_redo)
+        head("ВНЕШНИЙ ВИД")
+        self.act_theme = QAction("Тема", self)
+        self.act_theme.triggered.connect(self.cycle_theme)
+        add(self.act_theme)
+        self.act_tone = QAction("Тон: прожарка", self)
+        self.act_tone.setToolTip("Переключить подписи: прожарка / деловой тон")
+        self.act_tone.triggered.connect(self.toggle_tone)
+        add(self.act_tone)
+        self._side_btns[self.act_run].setObjectName("PrimaryTool")
+        tb.addWidget(side)
+    def _build_left(self) -> QWidget:
+        w = QWidget()
+        w.setObjectName("Panel")
+        w.setAttribute(Qt.WA_StyledBackground, True)
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(14, 14, 14, 14)
+        self.lbl_files = QLabel("<b>Файлы</b>")
+        lay.addWidget(self.lbl_files)
+        self.file_list = QListWidget()
+        self.file_list.setMaximumHeight(130)
+        lay.addWidget(self.file_list)
+        row = QHBoxLayout()
+        self.b_add = QPushButton("Добавить файлы")
+        self.b_add.clicked.connect(self.add_files)
+        self.b_folder = QPushButton("Добавить папку")
+        self.b_folder.clicked.connect(self.add_folder)
+        self.b_rmfile = QPushButton("Удалить файл")
+        self.b_rmfile.clicked.connect(self.remove_file)
+        self.b_clear = QPushButton("Очистить список")
+        self.b_clear.clicked.connect(self.clear_all)
+        for b in (self.b_add, self.b_folder, self.b_rmfile, self.b_clear):
+            row.addWidget(b)
+        lay.addLayout(row)
+
+        self.lbl_parts = QLabel("<b>Позиции деталей</b>")
+        lay.addWidget(self.lbl_parts)
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(["", "№", "Название / файл", "Кол-во", "Размер, мм", "Вращение", "Текст."])
+        self.table.horizontalHeaderItem(COL_ROT).setToolTip("Разрешённые повороты детали при раскладке")
+        self.table.horizontalHeaderItem(COL_GRAIN).setToolTip("У детали есть направление текстуры")
+        self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(46)
+        self.table.setShowGrid(False)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.ExtendedSelection)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(QHeaderView.Fixed)
+        hh.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)      # название занимает всё свободное место
+        hh.setMinimumSectionSize(24)
+        for col, w in ((COL_ON, 34), (COL_NUM, 34), (COL_QTY, 78), (COL_SIZE, 104), (COL_ROT, 110), (COL_GRAIN, 52)):
+            self.table.setColumnWidth(col, w)
+        hh.setStretchLastSection(False)
+        self.table.setWordWrap(False)
+        self.table.setTextElideMode(Qt.ElideMiddle)
+        self.table.itemChanged.connect(self._on_item_changed)
+        self.table.itemSelectionChanged.connect(self._on_table_selection)
+        self.table.cellClicked.connect(self._on_cell_clicked)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_menu)
+        QShortcut(QKeySequence.Delete, self.table, activated=self.remove_group, context=Qt.WidgetShortcut)
+        lay.addWidget(self.table)
+        row = QHBoxLayout()
+        self.b_rmpos = QPushButton("Удалить позицию")
+        self.b_rmpos.clicked.connect(self.remove_group)
+        self.b_on = QPushButton("Все вкл.")
+        self.b_on.clicked.connect(lambda: self._set_all(True))
+        self.b_off = QPushButton("Все выкл.")
+        self.b_off.clicked.connect(lambda: self._set_all(False))
+        for b in (self.b_rmpos, self.b_on, self.b_off):
+            row.addWidget(b)
+        lay.addLayout(row)
+        krow = QHBoxLayout()
+        self.chk_kit = QCheckBox("Комплект")
+        self.chk_kit.setToolTip("Количество в таблице — число деталей в ОДНОМ комплекте. Программа раскладывает\n"
+                                "целые комплекты: сама подбирает число комплектов под лимит листов (или по заданному).")
+        self.sp_kits = QSpinBox()
+        self.sp_kits.setRange(0, 10000)
+        self.sp_kits.setSpecialValueText("подобрать")
+        self.sp_kits.setPrefix("комплектов: ")
+        self.sp_kits.setEnabled(False)
+        self.chk_kit.toggled.connect(self.sp_kits.setEnabled)
+        self.chk_kit.toggled.connect(self._kit_toggled)
+        krow.addWidget(self.chk_kit)
+        krow.addWidget(self.sp_kits)
+        krow.addStretch(1)
+        lay.addLayout(krow)
+        self.total_label = QLabel("")
+        lay.addWidget(self.total_label)
+        run_row = QHBoxLayout()
+        self.btn_run = QPushButton("▶  ЗАПУСТИТЬ РАСКЛАДКУ")
+        self.btn_run.setObjectName("RunButton")
+        self.btn_run.setMinimumHeight(48)
+        self.btn_run.setCursor(Qt.PointingHandCursor)
+        self.btn_run.clicked.connect(self.run_nesting)
+        run_row.addWidget(self.btn_run, 3)
+        self.btn_stop = QPushButton("Стоп")
+        self.btn_stop.setMinimumHeight(48)
+        self.btn_stop.setEnabled(False)
+        self.btn_stop.clicked.connect(self.cancel_nesting)
+        run_row.addWidget(self.btn_stop, 1)
+        lay.addLayout(run_row)
+        return w
+
+    def _build_center(self) -> QWidget:
+        w = QWidget()
+        w.setObjectName("Center")
+        lay = QVBoxLayout(w)
+        lay.setContentsMargins(0, 0, 0, 0)
+        bar = QHBoxLayout()
+        self.btn_undo = QToolButton()
+        self.btn_redo = QToolButton()
+        for b, act, tip in ((self.btn_undo, self.act_undo, "Назад (Ctrl+Z)"), (self.btn_redo, self.act_redo, "Вперёд (Ctrl+Y)")):
+            b.setObjectName("GuideBtn")
+            b.setToolTip(tip)
+            b.setCursor(Qt.PointingHandCursor)
+            b.setFocusPolicy(Qt.NoFocus)
+            b.setIconSize(QSize(20, 20))
+            b.clicked.connect(act.trigger)
+            bar.addWidget(b)
+        bar.addSpacing(8)
+        self.lbl_viewmat = QLabel("Материал:")
+        self.cb_viewmat = QComboBox()
+        self.cb_viewmat.setMinimumContentsLength(14)
+        self.cb_viewmat.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_viewmat.currentIndexChanged.connect(self._on_viewmat)
+        self.lbl_viewmat.setVisible(False)
+        self.cb_viewmat.setVisible(False)
+        bar.addWidget(self.lbl_viewmat)
+        bar.addWidget(self.cb_viewmat)
+        bar.addWidget(QLabel("Вариант:"))
+        self.cb_variant = QComboBox()
+        self.cb_variant.setMinimumWidth(260)
+        self.cb_variant.currentIndexChanged.connect(self._on_variant)
+        bar.addWidget(self.cb_variant)
+        bar.addWidget(QLabel("Лист:"))
+        self.cb_sheet = QComboBox()
+        self.cb_sheet.currentIndexChanged.connect(self._on_sheet)
+        bar.addWidget(self.cb_sheet)
+        bar.addStretch(1)
+        for text, orient in (("╱ Линия по линии", "pick"), ("│ Верт.", "v"), ("─ Гориз.", "h")):
+            gb = QToolButton()
+            gb.setObjectName("GuideBtn")
+            gb.setText(text)
+            gb.setToolTip("Вспомогательная линия: появится на листе, её можно тянуть мышью.\n"
+                          "Двойной щелчок по линии — ввести положение числом, правая кнопка — удалить.\n"
+                          "Детали при перетаскивании прилипают к линиям краями."
+                          if orient != "pick" else
+                          "Создать вспомогательную линию по линии детали: щёлкните по любой линии — новая линия пройдёт под тем же "
+                          "углом через точку привязки (угол, узел, центр, пересечение, центр отверстия, сетка).")
+            gb.setCursor(Qt.PointingHandCursor)
+            gb.setFocusPolicy(Qt.NoFocus)
+            gb.clicked.connect(lambda _c=False, o=orient: self.add_guide(o))
+            bar.addWidget(gb)
+        bar.addWidget(QLabel("Шаг привязки:"))
+        self.sp_snap = _dspin(0, 1000, 0, 1, 1.0)
+        self.sp_snap.setSpecialValueText("выкл.")
+        self.sp_snap.setToolTip("Точки привязки на листе и шаг стрелок на клавиатуре. 0 — без привязки.")
+        self.sp_snap.valueChanged.connect(lambda v: self.canvas.set_snap(v))
+        bar.addWidget(self.sp_snap)
+        lay.addLayout(bar)
+        self.canvas = Canvas()
+        self.canvas.group_clicked.connect(self._on_canvas_group)
+        self.canvas.edited.connect(lambda m: self.statusBar().showMessage(m))
+        self.canvas.changed.connect(self._on_canvas_edit)
+        self.canvas.renest_requested.connect(self.renest_around)
+        self.canvas.history_changed.connect(self._sync_history)
+        self.canvas.guides_changed.connect(lambda: self.statusBar().showMessage(T("Линии изменены.")))
+        self.canvas.info.connect(lambda m: self.statusBar().showMessage(m))
+        lay.addWidget(self.canvas, 1)
+        self.stats = QLabel("")
+        self.stats.setObjectName("StatsCard")
+        self.stats.setWordWrap(True)
+        self.stats.setTextFormat(Qt.RichText)
+        lay.addWidget(self.stats)
+        return w
+
+    def _build_right(self) -> QWidget:
+        inner = QWidget()
+        inner.setObjectName("RightInner")
+        lay = QVBoxLayout(inner)
+        lay.setContentsMargins(12, 8, 12, 12)
+
+        box = QGroupBox("Лист материала")
+        form = QFormLayout(box)
+        self.sp_w = _dspin(10, 20000, 2800)
+        self.sp_h = _dspin(10, 20000, 2070)
+        self.sp_count = QSpinBox()
+        self.sp_count.setRange(0, 1000)
+        self.sp_count.setSpecialValueText("сколько потребуется")
+        self.sp_count.setToolTip("Лимит листов. 0 — сколько потребуется. В режиме «комплект» с пустым числом комплектов\n"
+                                 "программа подберёт максимум комплектов, которые влезут в этот лимит.")
+        self.sp_margin = _dspin(0, 500, 10)
+        self.sp_margin.setToolTip("Отступ от края листа до деталей")
+        self.sp_gap = _dspin(0, 200, 5)
+        self.sp_gap.setToolTip("Минимальное расстояние между контурами деталей. Меньше 1 мм программа не использует")
+        self.sp_tool = _dspin(0, 100, 0)
+        self.sp_tool.setToolTip("Если задан, зазор между деталями будет не меньше диаметра фрезы")
+        self.cb_curmat = QComboBox()
+        self.cb_curmat.setMinimumContentsLength(12)
+        self.cb_curmat.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.cb_curmat.setToolTip("Материал, параметры которого показаны ниже. В него же попадают новые файлы.\n"
+                                  "У каждого материала свой размер листа, отступы, лимит листов и направление текстуры.")
+        self.cb_curmat.currentIndexChanged.connect(self._on_curmat)
+        self.btn_mats = QPushButton("Списки…")
+        self.btn_mats.setToolTip("Списки материалов: группы, цвета и текстуры (Ctrl+M)")
+        self.btn_mats.clicked.connect(self.open_materials)
+        mrow = QHBoxLayout()
+        mrow.addWidget(self.cb_curmat, 1)
+        mrow.addWidget(self.btn_mats)
+        form.addRow("Материал", mrow)
+        form.addRow("Длина листа (X)", self.sp_w)
+        form.addRow("Ширина листа (Y)", self.sp_h)
+        self.cb_tex = QComboBox()
+        self.cb_tex.addItems(["Горизонтально (вдоль длины)", "Вертикально (вдоль ширины)"])
+        self.cb_tex.setToolTip("Куда направлены волокна на листе. Волокна детали идут вдоль её нарисованной оси X\n"
+                               "(как в БАЗИС-Мебельщик), поэтому при «Вертикально» такие детали укладываются повёрнутыми на 90°.")
+        form.addRow("Направление текстуры", self.cb_tex)
+        form.addRow("Количество листов", self.sp_count)
+        form.addRow("Отступ от края", self.sp_margin)
+        form.addRow("Расстояние между деталями", self.sp_gap)
+        form.addRow("Диаметр фрезы", self.sp_tool)
+        for w in (self.sp_w, self.sp_h, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_count):
+            w.valueChanged.connect(self._panel_changed)
+        self.cb_tex.currentIndexChanged.connect(self._panel_changed)
+        lay.addWidget(box)
+
+        box = QGroupBox("Текстура и алгоритм")
+        form = QFormLayout(box)
+        self.chk_texture = QCheckBox("Беречь направление текстуры")
+        self.chk_texture.setChecked(True)
+        self.chk_texture.setToolTip("Включено: детали с отметкой «Текстура» не поворачиваются на 90°, "
+                                    "допустимы только 0° и 180°.\nВыключено: действует выбранное вращение позиции.")
+        form.addRow(self.chk_texture)
+        self.chk_free = QCheckBox("Свободное вращение")
+        self.chk_free.setToolTip("Программа сама подбирает угол поворота каждой детали, в том числе косые углы,\n"
+                                 "чтобы уложить плотнее. Несовместимо с сохранением текстуры.")
+        self.chk_free.toggled.connect(lambda on: on and self.chk_texture.setChecked(False))
+        self.chk_texture.toggled.connect(lambda on: on and self.chk_free.setChecked(False))
+        form.addRow(self.chk_free)
+        self.cb_acc = QComboBox()
+        for text, _ in ACCURACY:
+            self.cb_acc.addItem(text)
+        self.cb_acc.setCurrentIndex(1)
+        form.addRow("Точность поиска", self.cb_acc)
+        self.sp_simp = _dspin(0, 1.0, 0.05, 3, 0.01)
+        self.sp_simp.setSpecialValueText("без упрощения")
+        self.sp_simp.setToolTip("При сохранении в DXF/SVG прямые участки из множества точек сливаются в одну линию,\n"
+                                "плавные кривые заменяются несколькими кривыми Безье. Допуск отклонения формы.\n"
+                                "Меньше значение — больше точек. «Без упрощения» — все исходные точки.")
+        form.addRow("Упрощение при сохранении", self.sp_simp)
+        self.sp_var = QSpinBox()
+        self.sp_var.setRange(1, 10)
+        self.sp_var.setValue(6)
+        self.sp_var.setToolTip("Сколько вариантов с разным порядком деталей попробовать. Лучший показывается первым")
+        form.addRow("Вариантов раскладки", self.sp_var)
+        self.sp_workers = QSpinBox()
+        self.sp_workers.setRange(0, 64)
+        self.sp_workers.setSpecialValueText("все ядра")
+        self.sp_workers.setToolTip("Сколько процессов использовать для расчёта: варианты считаются одновременно.\n"
+                                   "«Все ядра» — по числу ядер процессора. Меньше — компьютер остаётся отзывчивее.")
+        form.addRow("Процессов расчёта", self.sp_workers)
+        lay.addWidget(box)
+
+        box = QGroupBox("Параметры импорта")
+        form = QFormLayout(box)
+        self.join_tol = _dspin(0.001, 5.0, 0.05, 3, 0.01)
+        self.join_tol.setToolTip("Концы линий ближе этого расстояния считаются соединёнными")
+        self.flat_tol = _dspin(0.001, 1.0, 0.02, 3, 0.01)
+        self.flat_tol.setToolTip("Максимальное отклонение полигона от настоящей кривой")
+        self.chk_engrave = QCheckBox("Гравировка внутри детали")
+        self.chk_engrave.setChecked(True)
+        self.chk_engrave.setToolTip("Вырезы с контурами внутри (кольца, лепестки) и открытые линии внутри детали\n"
+                                    "не вырезаются, а сохраняются как рисунок на слое ENGRAVE.")
+        form.addRow(self.chk_engrave)
+        self.drop_frame = QCheckBox("Игнорировать внешнюю рамку")
+        form.addRow("Допуск стыковки", self.join_tol)
+        form.addRow("Точность кривых", self.flat_tol)
+        form.addRow(self.drop_frame)
+        btn = QPushButton("Применить к файлам")
+        btn.clicked.connect(self.rebuild_import)
+        form.addRow(btn)
+        lay.addWidget(box)
+
+        lay.addWidget(QLabel("<b>Отчёт</b>"))
+        self.report = QTextEdit()
+        self.report.setReadOnly(True)
+        self.report.setMinimumHeight(140)
+        lay.addWidget(self.report)
+        lay.addStretch(1)
+
+        sa = QScrollArea()
+        sa.setObjectName("RightScroll")
+        sa.setWidgetResizable(True)
+        sa.setWidget(inner)
+        sa.setMinimumWidth(380)
+        sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        return sa
+
+    # ------------------------------------------------------------ файлы
+    def _import_paths(self, paths: list[str], ask_layers: bool):
+        errors = []
+        added = 0
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            for p in paths:
+                try:
+                    raw = read_drawing(p)
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{os.path.basename(p)}: {exc}")
+                    continue
+                layers = None
+                if ask_layers and len(raw.layers) > 1:
+                    QApplication.restoreOverrideCursor()
+                    dlg = LayersDialog(os.path.basename(p), raw.layers, self)
+                    ok = dlg.exec() == QDialog.Accepted
+                    QApplication.setOverrideCursor(Qt.WaitCursor)
+                    if not ok:
+                        continue
+                    layers = dlg.selected()
+                try:
+                    self._sync_options()
+                    self.project.add_raw(raw, layers)
+                    added += 1
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{os.path.basename(p)}: {exc}")
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.refresh_all()
+        self.statusBar().showMessage(self.tx("status_added").format(n=added))
+        if errors:
+            QMessageBox.warning(self, "Не все файлы загружены", "\n".join(errors[:15]))
+
+    def add_files(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "Добавить чертежи", "", "Чертежи (*.dxf *.svg);;Все файлы (*)")
+        if paths:
+            self._import_paths(paths, ask_layers=len(paths) == 1)
+
+    def add_folder(self):
+        d = QFileDialog.getExistingDirectory(self, "Папка с чертежами")
+        if not d:
+            return
+        paths = []
+        for root, _dirs, files in os.walk(d):
+            for f in sorted(files):
+                if f.lower().endswith((".dxf", ".svg")):
+                    paths.append(os.path.join(root, f))
+        if not paths:
+            QMessageBox.information(self, "Папка пуста", "В папке нет файлов DXF или SVG.")
+            return
+        self._import_paths(paths, ask_layers=False)
+
+    # ------------------------------------------------- перетаскивание файлов
+    @staticmethod
+    def _collect_dropped(urls) -> list[str]:
+        paths: list[str] = []
+        for u in urls:
+            if not u.isLocalFile():
+                continue
+            p = u.toLocalFile()
+            if os.path.isdir(p):
+                for root, _dirs, files in os.walk(p):
+                    paths += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith((".dxf", ".svg"))]
+            elif p.lower().endswith((".dxf", ".svg")):
+                paths.append(p)
+        return paths
+
+    def dragEnterEvent(self, e):
+        if not self._busy and e.mimeData().hasUrls() and self._collect_dropped(e.mimeData().urls()):
+            e.acceptProposedAction()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        e.acceptProposedAction() if not self._busy and e.mimeData().hasUrls() else e.ignore()
+
+    def dropEvent(self, e):
+        paths = self._collect_dropped(e.mimeData().urls())
+        if not paths or self._busy:
+            e.ignore()
+            return
+        e.acceptProposedAction()
+        self._import_paths(paths, ask_layers=len(paths) == 1)
+
+    def _selected_rows(self) -> list[int]:
+        """Номера выбранных позиций в self.entries (строки-заголовки материалов пропускаются)."""
+        rows = {ix.row() for ix in self.table.selectedIndexes()}
+        if not rows and self.table.currentRow() >= 0:
+            rows = {self.table.currentRow()}
+        out = {self._row_entry[r] for r in rows if 0 <= r < len(self._row_entry) and self._row_entry[r] is not None}
+        return sorted(e for e in out if 0 <= e < len(self.entries))
+
+    def remove_file(self):
+        i = self.file_list.currentRow()
+        if i < 0 or i >= len(self.project.files):
+            rows = self._selected_rows()                # файл не выбран — берём файл выбранной позиции
+            if rows:
+                i = self.project.files.index(self.entries[rows[0]][0])
+            elif len(self.project.files) == 1:
+                i = 0
+            else:
+                QMessageBox.information(self, "Удаление", self.tx("pick_file"))
+                return
+        self.project.remove_file(i)
+        self._clear_results()
+        self.refresh_all()
+
+    def remove_group(self):
+        rows = self._selected_rows()
+        if not rows:
+            QMessageBox.information(self, "Удаление", self.tx("pick_pos"))
+            return
+        for g in [self.entries[r][1] for r in rows]:
+            self.project.remove_group(g)
+        self._clear_results()
+        self.refresh_all()
+
+    def clear_all(self):
+        if not self.project.files:
+            return
+        if QMessageBox.question(self, "Очистить список", "Убрать из списка все файлы и позиции?\n"
+                                "Результат раскладки тоже будет сброшен.") != QMessageBox.Yes:
+            return
+        self.project.files.clear()
+        self._clear_results()
+        self.refresh_all()
+        self.setWindowTitle(f"{APP_NAME} {__version__}")
+
+    # ------------------------------------------------------------ проект (.catn)
+    def save_project(self, as_new: bool = False):
+        from ..projectio import EXT, save_project
+        if not self.project.files:
+            QMessageBox.information(self, "Сохранение проекта", "В проекте пока нет файлов.")
+            return
+        path = self._proj_path
+        if as_new or not path:
+            path, _ = QFileDialog.getSaveFileName(self, "Сохранить проект", self._proj_path or ("проект" + EXT),
+                                                  f"Проект CatNesting (*{EXT})")
+        if not path:
+            return
+        if not path.lower().endswith(EXT):
+            path += EXT
+        try:
+            self._sync_options()
+            if self.view_mat:
+                self.mvariant[self.view_mat] = max(0, self.cb_variant.currentIndex())
+            self.project.default_material = self.cur_mat
+            for _sf, g in self.entries:
+                g.material = self._mat_of(g)
+            used = {g.material for _sf, g in self.entries} | {self.cur_mat} | set(self.mresults)
+            mats = [m for m in self.library.all() if m.name in used]
+            save_project(path, self.project, self._settings(), self.mresults or None, dict(self.mvariant),
+                         {"simplify": self.sp_simp.value(), "snap": self.sp_snap.value()}, __version__, mats)
+        except Exception:  # noqa: BLE001
+            QMessageBox.critical(self, "Ошибка сохранения проекта", traceback.format_exc())
+            return
+        self._proj_path = path
+        self.setWindowTitle(f"{APP_NAME} {__version__} — {os.path.basename(path)}")
+        self.statusBar().showMessage(f"Проект сохранён: {path}")
+
+    def open_project(self):
+        from ..projectio import EXT, ProjectError, load_project
+        if self._busy:
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Открыть проект", "", f"Проект CatNesting (*{EXT});;Все файлы (*)")
+        if not path:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            data = load_project(path)
+        except ProjectError as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Открыть проект", str(e))
+            return
+        except Exception:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Ошибка открытия проекта", traceback.format_exc())
+            return
+        QApplication.restoreOverrideCursor()
+        self.project = data["project"]
+        s, o = data["settings"], data["project"].options
+        self.library.merge(data["materials"])           # материалы проекта, которых нет в библиотеке, добавляются
+        self._save_library()
+        self._look_cache.clear()
+        self.cur_mat = self.project.default_material if self.library.find(self.project.default_material) else \
+            (self.library.first().name if self.library.first() else "")
+        self.project.default_material = self.cur_mat
+        self._fill_mat_combos()
+        if s.free_rotation:
+            self.chk_texture.setChecked(False)
+            self.chk_free.setChecked(True)
+        else:
+            self.chk_free.setChecked(False)
+            self.chk_texture.setChecked(s.keep_texture)
+        for k, (_name, res) in enumerate(ACCURACY):
+            if abs(res - s.resolution) < 1e-9:
+                self.cb_acc.setCurrentIndex(k)
+        self.sp_var.setValue(s.variants)
+        self.sp_workers.setValue(s.workers)
+        self.chk_kit.setChecked(s.kit_mode)
+        self.sp_kits.setValue(s.kits)
+        self.sp_snap.setValue(data["ui"].get("snap", 0.0))
+        self.flat_tol.setValue(o.flatten_tol)
+        self.join_tol.setValue(o.join_tol)
+        self.drop_frame.setChecked(o.drop_container)
+        self.chk_engrave.setChecked(o.engrave)
+        if "simplify" in data["ui"]:
+            self.sp_simp.setValue(data["ui"]["simplify"])
+        self._clear_results()
+        self.refresh_all()
+        mres = {n: r for n, r in data["mresults"].items() if r}
+        if mres:
+            self._job_only = None
+            self._set_loaded_results(mres, data["mvariants"])
+        self._proj_path = path
+        self.setWindowTitle(f"{APP_NAME} {__version__} — {os.path.basename(path)}")
+        msg = f"Проект открыт: {os.path.basename(path)}"
+        self.statusBar().showMessage(msg)
+        if data["warnings"]:
+            QMessageBox.warning(self, "Открыть проект", "\n".join(data["warnings"]))
+
+    def _set_loaded_results(self, mres: dict, mvar: dict):
+        self.mresults = dict(mres)
+        self.mvariant = {n: int(mvar.get(n, 0)) for n in mres}
+        self.view_mat = next(iter(self.mresults))
+        self._refresh_view_combo()
+        self.act_sheet.setEnabled(True)
+        self._show_material(self.view_mat)
+        self.act_sheet.setChecked(True)
+        self.act_parts.setChecked(False)
+        self.act_dxf.setEnabled(True)
+        self.act_svg.setEnabled(True)
+
+    def _sync_options(self):
+        self.project.options = ImportOptions(flatten_tol=self.flat_tol.value(), join_tol=self.join_tol.value(),
+                                             drop_container=self.drop_frame.isChecked(),
+                                             engrave=self.chk_engrave.isChecked())
+
+    def rebuild_import(self):
+        self._sync_options()
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            self.project.rebuild()
+        finally:
+            QApplication.restoreOverrideCursor()
+        self._clear_results()
+        self.refresh_all()
+
+    # ------------------------------------------------------------ таблица
+    def refresh_all(self):
+        self.file_list.clear()
+        for sf in self.project.files:
+            self.file_list.addItem(f"{sf.name}  —  позиций: {len(sf.result.groups)}")
+        if not self.project.files:
+            hint = QListWidgetItem(self.tx("drop_hint"))
+            hint.setFlags(Qt.NoItemFlags)
+            self.file_list.addItem(hint)
+        self.entries = self.project.entries()
+        self._fill_table()
+        self._fill_report()
+        if self.act_sheet.isChecked() and self.results:
+            return
+        self.act_parts.setChecked(True)
+        self.canvas.show_groups([g for _, g in self.entries])
+
+    def _sections(self) -> list[tuple[str, list[int]]]:
+        """[(материал, [номера позиций])] в порядке библиотеки; материалы без позиций не показываются."""
+        by: dict[str, list[int]] = {}
+        for k, (_sf, g) in enumerate(self.entries):
+            by.setdefault(self._mat_of(g), []).append(k)
+        order = [m.name for m in self.library.all() if m.name in by]
+        return [(n, by[n]) for n in order]
+
+    def _fill_table(self):
+        assign_numbers([g for _, g in self.entries])
+        sections = self._sections()
+        self.table.blockSignals(True)
+        self.table.clearSelection()
+        self.table.clearSpans()
+        self.table.setRowCount(0)
+        self._row_entry = []
+        self._entry_row = {}
+        self._hdr_names: dict[int, str] = {}
+        for name, idxs in sections:
+            self._row_entry.append(None)
+            for k in idxs:
+                self._row_entry.append(k)
+        self.table.setRowCount(len(self._row_entry))
+        bold = QFont(self.table.font())
+        bold.setBold(True)
+        for r, k in enumerate(self._row_entry):
+            if k is None:
+                continue
+            self._entry_row[k] = r
+        r = 0
+        for name, idxs in sections:
+            m = self.library.find(name)
+            open_ = name not in self._collapsed
+            pcs = sum(self.entries[k][1].qty for k in idxs if self.entries[k][1].enabled)
+            size = f"  ·  {m.width:.0f}×{m.height:.0f}" if m else ""
+            head = QTableWidgetItem(f"{'▾' if open_ else '▸'}  {name}{size}  —  {len(idxs)} {T('поз.')}, {pcs} {T('шт.')}")
+            head.setFlags(Qt.ItemIsEnabled)
+            head.setFont(bold)
+            head.setBackground(QBrush(self.table.palette().midlight()))
+            head.setToolTip(T("Щёлкните, чтобы свернуть или развернуть список материала"))
+            if m is not None:
+                try:
+                    head.setIcon(QIcon(self._look(m)[0].scaled(18, 18, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)))
+                except Exception:  # noqa: BLE001
+                    pass
+            self.table.setItem(r, 0, head)
+            self.table.setSpan(r, 0, 1, self.table.columnCount())
+            self.table.setRowHeight(r, 30)
+            self._hdr_names[r] = name
+            for k in idxs:
+                r += 1
+                self._fill_row(r, k)
+                self.table.setRowHidden(r, not open_)
+            r += 1
+        self.table.blockSignals(False)
+        retranslate(self.table)
+        self._update_totals()
+
+    def _fill_row(self, r: int, k: int):
+        sf, g = self.entries[k]
+        on = QTableWidgetItem()
+        on.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+        on.setCheckState(Qt.Checked if g.enabled else Qt.Unchecked)
+        on.setToolTip("Включить позицию в раскладку")
+        self.table.setItem(r, COL_ON, on)
+        num = QTableWidgetItem(str(g.number or k + 1))
+        num.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        self.table.setItem(r, COL_NUM, num)
+        name = QTableWidgetItem(f"{g.name} — {sf.name}")
+        name.setToolTip(f"{g.name} — {sf.name}")
+        name.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        self.table.setItem(r, COL_NAME, name)
+        spin = QSpinBox()
+        spin.setRange(0, 999)                       # больше трёх знаков в позиции не бывает
+        spin.setFixedWidth(66)
+        spin.setValue(min(999, g.qty))
+        spin.valueChanged.connect(lambda v, grp=g: self._on_qty(grp, v))
+        self.table.setCellWidget(r, COL_QTY, spin)
+        it = QTableWidgetItem(f"{g.width:.0f} × {g.height:.0f}")
+        it.setToolTip(f"{g.width:.1f} × {g.height:.1f} мм, площадь {g.area / 100:,.1f} см²".replace(",", " "))
+        it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
+        it.setTextAlignment(Qt.AlignCenter)
+        self.table.setItem(r, COL_SIZE, it)
+        cb = QComboBox()
+        cb.addItems(ROTATIONS)
+        cb.setToolTip("Нет — не вращать; 0°/180° — только переворот; Кратно 90° — повороты на 90°; "
+                      "Свободно — угол подбирает программа")
+        cb.setCurrentIndex(g.rotation)
+        cb.currentIndexChanged.connect(lambda v, grp=g: setattr(grp, "rotation", v))
+        self.table.setCellWidget(r, COL_ROT, cb)
+        ck = QCheckBox()
+        ck.setChecked(g.grain)
+        ck.setToolTip("У детали есть направление текстуры (при включённой общей галочке не вращается на 90°)")
+        ck.toggled.connect(lambda v, grp=g: setattr(grp, "grain", v))
+        holder = QWidget()
+        hl = QHBoxLayout(holder)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setAlignment(Qt.AlignCenter)
+        hl.addWidget(ck)
+        self.table.setCellWidget(r, COL_GRAIN, holder)
+
+    def _on_cell_clicked(self, row: int, _col: int):
+        name = getattr(self, "_hdr_names", {}).get(row)
+        if name is None:
+            return
+        if name in self._collapsed:
+            self._collapsed.discard(name)
+        else:
+            self._collapsed.add(name)
+        self._fill_table()
+
+    def _table_menu(self, pos):
+        rows = self._selected_rows()
+        menu = QMenu(self)
+        if rows:
+            sub = menu.addMenu(T("Перенести в материал"))
+            for grp, ms in self.library.groups.items():
+                gm = sub.addMenu(grp) if len(self.library.groups) > 1 else sub
+                for m in ms:
+                    a = gm.addAction(m.name)
+                    a.triggered.connect(lambda _c=False, n=m.name: self._set_material(rows, n))
+            menu.addSeparator()
+            menu.addAction(T("Удалить позицию"), self.remove_group)
+        menu.addAction(T("Развернуть все"), lambda: (self._collapsed.clear(), self._fill_table()))
+        menu.addAction(T("Свернуть все"), lambda: (self._collapsed.update(n for n, _ in self._sections()), self._fill_table()))
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _fill_report(self):
+        lines = []
+        for sf in self.project.files:
+            i = sf.result.info
+            lines.append(f"<b>{sf.name}</b>: {i['units']}; деталей {i['parts']}, отверстий {i['holes']}")
+            for w in sf.result.warnings:
+                lines.append(f"&nbsp;&nbsp;• {w}")
+        self.report.setHtml("<br>".join(lines) if lines else "Файлы не добавлены.")
+
+    def _update_totals(self):
+        pcs = sum(g.qty for _, g in self.entries if g.enabled)
+        area = sum(g.qty * g.area for _, g in self.entries if g.enabled)
+        self.total_label.setText(f"К раскладке: {pcs} шт., общая площадь {area / 1e6:.3f} м²")
+
+    def _set_all(self, on: bool):
+        for _sf, g in self.entries:
+            g.enabled = on
+        self._fill_table()
+        self.canvas.refresh_styles()
+
+    def _on_item_changed(self, item: QTableWidgetItem):
+        k = self._row_entry[item.row()] if 0 <= item.row() < len(self._row_entry) else None
+        if item.column() == COL_ON and k is not None:
+            self.entries[k][1].enabled = item.checkState() == Qt.Checked
+            self.canvas.refresh_styles()
+            self._update_totals()
+
+    def _on_qty(self, grp, value: int):
+        grp.qty = value
+        self._update_totals()
+
+    def _on_table_selection(self):
+        rows = self._selected_rows()
+        if rows:
+            sf = self.entries[rows[0]][0]
+            if sf in self.project.files:
+                self.file_list.setCurrentRow(self.project.files.index(sf))    # «Выкинь файл» работает по выбранной позиции
+        if rows and self.act_parts.isChecked():
+            self.canvas.select_group(rows[0])
+
+    def _on_canvas_edit(self, msg: str):
+        self.statusBar().showMessage(msg)
+        v = self.cb_variant.currentIndex()
+        if 0 <= v < len(self.results):
+            res = self.results[v]
+            res.manual_note = msg                   # проверка после ручной правки не пересчитывается
+            res.stats = compute_stats(res.sheets, res.settings, res.requested)
+            self._show_stats(res)
+            self.cb_sheet.blockSignals(True)
+            for k, sh in enumerate(res.sheets):
+                self.cb_sheet.setItemText(k, f"Лист {sh.index} ({len(sh.placed)} дет.)")
+            self.cb_sheet.blockSignals(False)
+
+    def _on_canvas_group(self, gi: int):
+        if self.act_sheet.isChecked():                      # на листе номер — внутри списка деталей материала
+            gl = self._groups_of(self.view_mat)
+            if not 0 <= gi < len(gl):
+                return
+            gi = next((k for k, (_sf, g) in enumerate(self.entries) if g is gl[gi]), -1)
+        r = self._entry_row.get(gi)
+        if r is None:
+            return
+        if self.table.isRowHidden(r):
+            self._collapsed.discard(self._mat_of(self.entries[gi][1]))
+            self._fill_table()
+            r = self._entry_row.get(gi)
+        self.table.blockSignals(True)
+        self.table.selectRow(r)
+        self.table.blockSignals(False)
+
+    # ------------------------------------------------------------ раскладка
+    def _settings(self) -> SheetSettings:
+        return SheetSettings(
+            width=self.sp_w.value(), height=self.sp_h.value(), count=self.sp_count.value(),
+            margin=self.sp_margin.value(), gap=self.sp_gap.value(), tool_diameter=self.sp_tool.value(),
+            keep_texture=self.chk_texture.isChecked(), free_rotation=self.chk_free.isChecked(), resolution=ACCURACY[self.cb_acc.currentIndex()][1],
+            variants=self.sp_var.value(), workers=self.sp_workers.value(),
+            texture_vertical=self.cb_tex.currentIndex() == 1, kit_mode=self.chk_kit.isChecked(),
+            kits=self.sp_kits.value())
+
+    def _set_busy(self, busy: bool):
+        self._busy = busy
+        self.left.setEnabled(not busy)
+        self.right.setEnabled(not busy)
+        self.act_run.setEnabled(not busy)
+        self.act_cancel.setEnabled(busy)
+        self.btn_run.setEnabled(not busy)
+        self.btn_run.setText(self.tx("busy") if busy else self.tx("run"))
+        self.btn_stop.setEnabled(busy)
+        self.progress.setVisible(busy)
+
+    def run_nesting(self, *_args):
+        try:
+            self._run_nesting(None, None)
+        except Exception:  # noqa: BLE001
+            self._set_busy(False)
+            QMessageBox.critical(self, "Ошибка запуска раскладки", traceback.format_exc())
+
+    def renest_around(self):
+        """Перераскладка материала, который показан: замороженные детали остаются на местах, детали с заблокированным
+        вращением сохраняют угол (но могут сдвигаться), остальное раскладывается заново."""
+        v = self.cb_variant.currentIndex()
+        if self._busy or v < 0 or v >= len(self.results):
+            return
+        res = self.results[v]
+        gl = self._groups_of(self.view_mat)
+        fixed, locked = [], []
+        for k, sh in enumerate(res.sheets):
+            for p in sh.placed:
+                if p.group_index >= len(gl) or p.group is not gl[p.group_index]:
+                    continue
+                if p.frozen:
+                    fixed.append(dict(gi=p.group_index, sheet=k, matrix=p.matrix.copy(), angle=p.angle, flip=p.flip,
+                                      lock_rot=p.lock_rot, gid=p.gid))
+                elif p.lock_rot:
+                    locked.append(dict(gi=p.group_index, angle=p.angle, flip=p.flip, gid=p.gid))
+        self._run_nesting(fixed, locked, only=self.view_mat)
+
+    def _run_nesting(self, fixed=None, locked=None, only: str | None = None):
+        """Раскладка по материалам: для каждого материала со включёнными деталями — своё задание со своим листом."""
+        if self._busy:
+            return
+        groups = [g for _, g in self.entries]
+        assign_numbers(groups)
+        for g in groups:
+            g.material = self._mat_of(g)
+        base = self._settings()
+        jobs = []
+        for name, _idx in self._sections():
+            if only is not None and name != only:
+                continue
+            gl = self._groups_of(name)
+            if not any(g.enabled and g.qty > 0 for g in gl):
+                continue
+            m = self.library.find(name)
+            st = m.settings(base)
+            if st.usable_w <= 0 or st.usable_h <= 0:
+                QMessageBox.warning(self, "Раскладка", f"{name}: " + T("отступ от края больше размера листа."))
+                return
+            jobs.append(dict(name=name, groups=gl, settings=st, fixed=fixed or None, locked=locked or None))
+        if not jobs:
+            QMessageBox.information(self, "Раскладка", self.tx("no_parts"))
+            return
+        self._job_only = only
+        self.progress.setValue(0)
+        self._set_busy(True)
+        self.statusBar().showMessage(self.tx("status_run"))
+        self.worker = NestWorker(jobs)
+        self.worker.progress.connect(self._on_progress)
+        self.worker.done.connect(self._on_done)
+        self.worker.failed.connect(self._on_failed)
+        self.worker.start()
+
+    def cancel_nesting(self):
+        if self.worker:
+            self.worker.cancel()
+            self.statusBar().showMessage("Останавливаю…")
+
+    def _on_progress(self, f: float, msg: str):
+        self.progress.setValue(int(f * 100))
+        self.statusBar().showMessage(msg)
+
+    def _on_failed(self, text: str):
+        self._set_busy(False)
+        if text:
+            QMessageBox.critical(self, "Ошибка раскладки", text)
+        self.statusBar().showMessage("Раскладка остановлена" if not text else "Ошибка раскладки")
+
+    def _on_done(self, data: dict):
+        self._set_busy(False)
+        if self._job_only is None:
+            self.mresults = dict(data)
+            self.mvariant = {}
+        else:
+            self.mresults.update(data)
+            for n in data:
+                self.mvariant[n] = 0
+        if self.view_mat not in self.mresults or self._job_only is None:
+            self.view_mat = next(iter(self.mresults), "")
+        self._job_only = None
+        self._refresh_view_combo()
+        self.act_sheet.setEnabled(True)
+        self._show_material(self.view_mat)
+        self.act_sheet.setChecked(True)
+        self.act_parts.setChecked(False)
+        self.act_dxf.setEnabled(True)
+        self.act_svg.setEnabled(True)
+        ks = getattr(self.worker, "kits_used", {}) if self.worker else {}
+        extra = ""
+        if ks:
+            extra = " " + T("Комплектов") + ": " + ", ".join(f"{n}: {k}" if len(ks) > 1 else str(k) for n, k in ks.items()) + "."
+        self.statusBar().showMessage(self.tx("status_done") + extra)
+
+    def _clear_results(self):
+        self.mresults = {}
+        self.mvariant = {}
+        self.view_mat = ""
+        self._refresh_view_combo()
+        self.cb_variant.blockSignals(True)
+        self.cb_variant.clear()
+        self.cb_variant.blockSignals(False)
+        self.cb_sheet.blockSignals(True)
+        self.cb_sheet.clear()
+        self.cb_sheet.blockSignals(False)
+        self.stats.setText("")
+        self.act_sheet.setEnabled(False)
+        self.act_sheet.setChecked(False)
+        self.act_parts.setChecked(True)
+        self.act_dxf.setEnabled(False)
+        self.act_svg.setEnabled(False)
+
+    @staticmethod
+    def _file_part(name: str) -> str:
+        import re
+        return re.sub(r'[\\/:*?"<>|]', "_", name).strip() or "материал"
+
+    def _export(self, kind: str):
+        """Сохраняет раскладки ВСЕХ материалов (выбранный вариант каждого) в папку: «<материал>_<номер листа>.<тип>»."""
+        todo = []
+        for name, res_list in self.mresults.items():
+            v = self.mvariant.get(name, 0)
+            if name == self.view_mat:
+                v = max(0, self.cb_variant.currentIndex())
+            if res_list and 0 <= v < len(res_list) and res_list[v].sheets:
+                todo.append((name, res_list[v]))
+        if not todo:
+            QMessageBox.information(self, "Сохранение", self.tx("no_result"))
+            return
+        assign_numbers([g for _, g in self.entries])
+        d = QFileDialog.getExistingDirectory(self, f"Папка для файлов {kind.upper()}")
+        if not d:
+            return
+        ext = kind
+        plan = [(os.path.join(d, f"{self._file_part(name)}_{sh.index}.{ext}"), sh) for name, res in todo for sh in res.sheets]
+        exist = [os.path.basename(p) for p, _ in plan if os.path.exists(p)]
+        if exist and QMessageBox.question(
+                self, "Сохранение", T("Файлы уже есть и будут заменены:") + "\n" + "\n".join(exist[:8])
+                + ("\n…" if len(exist) > 8 else "")) != QMessageBox.Yes:
+            return
+        try:
+            from ..export.writers import write_dxf, write_svg
+            writer = write_dxf if kind == "dxf" else write_svg
+            for p, sh in plan:
+                writer(p, sh, simplify=self.sp_simp.value())
+        except Exception:  # noqa: BLE001
+            QMessageBox.critical(self, "Ошибка сохранения", traceback.format_exc())
+            return
+        names = "\n".join(os.path.basename(p) for p, _ in plan[:10]) + ("\n…" if len(plan) > 10 else "")
+        QMessageBox.information(self, "Сохранение", f"{self.tx('saved')} {d}\n{names}\n\n" + T("Масштаб 1:1, миллиметры."))
+        self.statusBar().showMessage(f"{self.tx('saved')} {d} ({len(plan)})")
+
+    def _on_variant(self, idx: int):
+        if idx < 0 or idx >= len(self.results):
+            return
+        self.mvariant[self.view_mat] = idx
+        res = self.results[idx]
+        self.cb_sheet.blockSignals(True)
+        self.cb_sheet.clear()
+        for sh in res.sheets:
+            self.cb_sheet.addItem(f"Лист {sh.index} ({len(sh.placed)} дет.)")
+        self.cb_sheet.blockSignals(False)
+        self._show_stats(res)
+        if res.sheets:
+            self.cb_sheet.setCurrentIndex(0)
+            self._on_sheet(0)
+        else:
+            self.canvas.show_groups([])
+
+    def _on_sheet(self, idx: int):
+        v = self.cb_variant.currentIndex()
+        if v < 0 or v >= len(self.results) or idx < 0:
+            return
+        res = self.results[v]
+        if idx < len(res.sheets):
+            self.act_sheet.setChecked(True)
+            self.act_parts.setChecked(False)
+            self._apply_sheet_look()
+            self.canvas.show_sheet(res.sheets[idx], res.settings.eff_gap)
+
+    def show_parts_view(self):
+        self.act_parts.setChecked(True)
+        self.act_sheet.setChecked(False)
+        self.canvas.show_groups([g for _, g in self.entries])
+
+    def show_sheet_view(self):
+        self.act_sheet.setChecked(True)
+        self.act_parts.setChecked(False)
+        self._on_sheet(self.cb_sheet.currentIndex())
+
+    def _show_stats(self, res):
+        st = res.stats
+        v = getattr(res, "verify", None)
+        mat = self.library.find(self.view_mat)
+        rows = [
+            f"<b>Листов использовано:</b> {st['sheets']} &nbsp; <b>Размещено деталей:</b> {st['placed']} из {st['requested']}",
+            f"<b>Площадь деталей:</b> {st['parts_area'] / 1e6:.3f} м² &nbsp; "
+            f"<b>Площадь листов:</b> {st['sheet_area'] / 1e6:.3f} м² &nbsp; "
+            f"<b>Отходы:</b> {st['waste_area'] / 1e6:.3f} м²",
+            f"<b>Плотность укладки:</b> {st['density']:.1f}% "
+            f"<span style='color:gray'>(детали / занятая ими область; последний лист считается по занятому прямоугольнику)</span>",
+            f"<b>Использование всего листа:</b> {st['utilization']:.1f}% "
+            f"<span style='color:gray'>(остаток листа остаётся свободным для следующих заказов)</span>",
+        ]
+        if mat is not None:
+            rows.insert(0, f"<b>Материал:</b> {mat.name} &nbsp; <b>Лист:</b> {res.settings.width:.0f} × {res.settings.height:.0f} мм, "
+                           f"отступ {res.settings.margin:g}, зазор {res.settings.gap:g}")
+        ki = getattr(res, "kit_info", None)
+        if ki:
+            rows.insert(0, f"<b>Комплектов:</b> {ki['kits']} &nbsp; <b>Листов:</b> {ki['sheets']} из {ki['limit']}"
+                           f"{'' if ki['limit_given'] else ' (лимит не задан — взято 10)'} &nbsp; "
+                           f"<b>КИМ:</b> {ki['kim'] * 100:.1f}% "
+                           f"<span style='color:gray'>({'подобрано перебором' if ki['auto'] else 'заданное число комплектов'}; "
+                           f"КИМ = площадь деталей / площадь использованных листов)</span>")
+        if self.roast:
+            rows.append(f"<i>{roast_verdict(st['density'])}</i>")
+        for g, n, why in res.unplaced:
+            rows.append(f"<span style='color:{self._bad_color}'>Не размещено: {g.name} × {n} ({why})</span>")
+        note = getattr(res, "manual_note", None)
+        if note:
+            rows.append(f"<i>Ручная правка: {note} Проверка раскладки после правок не пересчитывается.</i>")
+        if v is not None:
+            if v["ok"]:
+                md = v["min_distance"]
+                rows.append(f"<span style='color:{self._ok_color}'>Проверка: пересечений нет, зазоры соблюдены"
+                            + (f" (минимальный {md:.2f} мм)" if md is not None else "") + "</span>")
+            else:
+                rows.append(f"<span style='color:{self._bad_color}'>Проверка нашла проблемы: " + "; ".join(v["problems"][:3]) + "</span>")
+        self.stats.setText("<br>".join(rows))
+
+
+def _install_excepthook():
+    """В оконном .exe нет консоли: любую необработанную ошибку показываем и пишем в файл."""
+    log = os.path.join(os.path.expanduser("~"), "CatNesting_error.log")
+
+    def hook(etype, value, tb):
+        text = "".join(traceback.format_exception(etype, value, tb))
+        try:
+            with open(log, "a", encoding="utf-8") as f:
+                f.write(text + "\n")
+        except OSError:
+            pass
+        try:
+            QMessageBox.critical(None, "Ошибка CatNesting", f"{text}\n\nЖурнал: {log}")
+        except Exception:  # noqa: BLE001
+            pass
+
+    sys.excepthook = hook
+
+
+def run(argv=None) -> int:
+    _install_excepthook()
+    if sys.platform == "win32":
+        try:                       # свой идентификатор: панель задач показывает иконку кота, а не значок Python/безымянный
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("CatNesting.CatNesting.App")
+        except Exception:  # noqa: BLE001
+            pass
+    app = QApplication(argv if argv is not None else sys.argv)
+    app.setApplicationName(APP_NAME)
+    app.setWindowIcon(app_icon())
+    win = MainWindow()
+    win.show()
+    return app.exec()
