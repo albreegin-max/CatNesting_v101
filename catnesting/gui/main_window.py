@@ -815,8 +815,8 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(QHeaderView.Fixed)
         hh.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)      # название занимает всё свободное место
         hh.setMinimumSectionSize(24)
-        for col, w in ((COL_ON, 34), (COL_NUM, 34), (COL_QTY, 78), (COL_SIZE, 104), (COL_ROT, 110), (COL_GRAIN, 52)):
-            self.table.setColumnWidth(col, w)
+        for col, cw in ((COL_ON, 34), (COL_NUM, 34), (COL_QTY, 78), (COL_SIZE, 104), (COL_ROT, 110), (COL_GRAIN, 52)):
+            self.table.setColumnWidth(col, cw)
         hh.setStretchLastSection(False)
         self.table.setWordWrap(False)
         self.table.setTextElideMode(Qt.ElideMiddle)
@@ -987,8 +987,8 @@ class MainWindow(QMainWindow):
         form.addRow("Отступ от края", self.sp_margin)
         form.addRow("Расстояние между деталями", self.sp_gap)
         form.addRow("Диаметр фрезы", self.sp_tool)
-        for w in (self.sp_w, self.sp_h, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_count):
-            w.valueChanged.connect(self._panel_changed)
+        for sw in (self.sp_w, self.sp_h, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_count):
+            sw.valueChanged.connect(self._panel_changed)
         self.cb_tex.currentIndexChanged.connect(self._panel_changed)
         lay.addWidget(box)
 
