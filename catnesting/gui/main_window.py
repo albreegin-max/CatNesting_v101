@@ -5,7 +5,7 @@ import os
 import sys
 import traceback
 
-from PySide6.QtCore import QSettings, QSize, QStandardPaths, Qt, QThread, Signal
+from PySide6.QtCore import QSettings, QSize, QStandardPaths, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QAction, QBrush, QFont, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QSizePolicy, QToolButton, QApplication, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFileDialog, QGridLayout, QInputDialog, QMenu,
@@ -180,15 +180,14 @@ class MainWindow(QMainWindow):
         self.entries: list = []
         self.mresults: dict[str, list] = {}       # раскладки по материалам
         self.mvariant: dict[str, int] = {}
-        self.view_mat = ""                        # материал, раскладка которого показана
         self._look_cache: dict = {}
         self._loading_panel = False
-        self._job_only = None
         self.library = self._load_library()
         first = self.library.first()
         self.cur_mat = first.name if first else ""
         self.project.default_material = self.cur_mat
-        self._collapsed: set[str] = set()
+        self.tabs: list[str] = [self.cur_mat]      # открытые вкладки: по одной на материал
+        self._tabs_busy = False
         self._row_entry: list = []
         self._entry_row: dict = {}
         self.worker: NestWorker | None = None
@@ -223,7 +222,7 @@ class MainWindow(QMainWindow):
         split.setStretchFactor(0, 0)
         split.setStretchFactor(1, 1)
         split.setStretchFactor(2, 0)
-        split.setSizes([760, 650, 330])
+        split.setSizes([720, 650, 340])
         self.setCentralWidget(split)
         # Принимает файлы всё окно; дочерние виджеты пропускают их наверх
         self.setAcceptDrops(True)
@@ -234,13 +233,14 @@ class MainWindow(QMainWindow):
         self.progress.setMaximumWidth(260)
         self.progress.setVisible(False)
         self.statusBar().addPermanentWidget(self.progress)
+        self.setMenuWidget(self._build_menu_row())
         self._build_menu()
+        self._fit_menubar()
         for w in (self.act_add, self.act_folder, self.act_run, self.act_cancel, self.act_dxf, self.act_svg, self.act_tone,
                   self.act_theme, self.act_clear, self.b_add, self.b_folder, self.b_rmfile, self.b_rmpos, self.b_clear,
                   self.b_on, self.b_off, self.lbl_files, self.lbl_parts, self.btn_stop, self.btn_run):
             w._noi18n = True                    # их текст задаёт код (тон «прожарка/деловой», тема)
-        for w in (self.stats, self.total_label, self.cb_variant, self.cb_sheet, self.cb_viewmat, self.cb_curmat,
-                  self.lbl_viewmat):
+        for w in (self.stats, self.total_label, self.cb_variant, self.cb_sheet, self.cb_curmat):
             w._noi18n = True                    # динамические тексты не трогаем
         self._fill_mat_combos()
         self.refresh_all()
@@ -251,8 +251,13 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ материалы
     @property
+    def view_mat(self) -> str:
+        """Раскладка показывается для активной вкладки."""
+        return self.cur_mat
+
+    @property
     def results(self) -> list:
-        return self.mresults.get(self.view_mat, [])
+        return self.mresults.get(self.cur_mat, [])
 
     @staticmethod
     def _library_path() -> str:
@@ -279,10 +284,17 @@ class MainWindow(QMainWindow):
             pass
 
     def _mat_of(self, g) -> str:
-        """Материал позиции; если он удалён из библиотеки — материал по умолчанию."""
+        """Материал позиции; если он удалён из библиотеки — первая вкладка."""
         if g.material and self.library.find(g.material) is not None:
             return g.material
-        return self.cur_mat
+        return self.tabs[0] if self.tabs else self.cur_mat
+
+    def _tab_idx(self) -> list[int]:
+        """Номера позиций (в self.entries) активной вкладки."""
+        return [k for k, (_sf, g) in enumerate(self.entries) if self._mat_of(g) == self.cur_mat]
+
+    def _tab_groups(self) -> list:
+        return [self.entries[k][1] for k in self._tab_idx()]
 
     def _groups_of(self, name: str) -> list:
         return [g for _sf, g in self.entries if self._mat_of(g) == name]
@@ -355,15 +367,30 @@ class MainWindow(QMainWindow):
         self._save_library()
 
     def _on_curmat(self, _i=0):
+        """Выбор материала в панели меняет материал активной вкладки (позиции вкладки переезжают вместе с ней)."""
         if self._loading_panel:
             return
         name = self.cb_curmat.currentText()
-        if not name or self.library.find(name) is None:
+        if not name or name == self.cur_mat or self.library.find(name) is None:
             return
+        if name in self.tabs:
+            QMessageBox.information(self, T("Материал"), T("Этот материал уже открыт в другой вкладке. "
+                                    "Перенесите позиции туда правой кнопкой: «Перенести в материал»."))
+            self._fill_mat_combos()
+            return
+        old = self.cur_mat
+        for g in self._tab_groups():
+            g.material = name
+        self.mresults.pop(old, None)
+        self.mvariant.pop(old, None)
+        self.tabs[self.tabs.index(old)] = name
         self.cur_mat = name
         self.project.default_material = name
-        self._bind_panel()
-        self.statusBar().showMessage(T("Новые файлы будут добавляться в материал") + f": {name}")
+        self._fill_mat_combos()
+        self._sync_tabbar()
+        self._fill_table()
+        self._show_tab()
+        self.statusBar().showMessage(T("Материал вкладки") + f": {name}")
 
     def open_materials(self):
         from .materials_dialog import MaterialsDialog
@@ -375,17 +402,23 @@ class MainWindow(QMainWindow):
         self.library = dlg.lib
         self._look_cache.clear()
         self._save_library()
-        self._fill_mat_combos()
-        for g in [g for _sf, g in self.entries]:
-            g.material = self._mat_of(g)             # позиции удалённых материалов уходят в текущий
-        gone = [n for n in self.mresults if self.library.find(n) is None]
-        for n in gone:
+        for n in [n for n in self.mresults if self.library.find(n) is None]:
             self.mresults.pop(n, None)
-        self._after_results_changed()
+        self.tabs = [n for n in self.tabs if self.library.find(n) is not None]
+        if not self.tabs:
+            first = self.library.first()
+            self.tabs = [first.name] if first else []
+        if self.cur_mat not in self.tabs and self.tabs:
+            self.cur_mat = self.tabs[0]
+        self.project.default_material = self.cur_mat
+        for g in [g for _sf, g in self.entries]:
+            g.material = self._mat_of(g)             # позиции удалённых материалов уходят в первую вкладку
+        self._fill_mat_combos()
         self.refresh_all()
+        self._show_tab()
 
     def _set_material(self, rows: list[int], name: str):
-        """Переносит выбранные позиции в материал name; раскладки затронутых материалов сбрасываются."""
+        """Переносит выбранные позиции в материал name (вкладка откроется, если её ещё нет)."""
         touched = {name}
         for r in rows:
             g = self.entries[r][1]
@@ -393,36 +426,19 @@ class MainWindow(QMainWindow):
             g.material = name
         for n in touched:
             self.mresults.pop(n, None)
-        self._after_results_changed()
+        if name not in self.tabs:
+            self.tabs.append(name)
         self.refresh_all()
+        self._show_tab()
+        self.statusBar().showMessage(T("Перенесено в материал") + f": {name}")
 
     def _after_results_changed(self):
-        """Обновляет строку просмотра после того, как набор раскладок изменился."""
         if not self.mresults:
             self._clear_results()
-            return
-        if self.view_mat not in self.mresults:
-            self.view_mat = next(iter(self.mresults))
-        self._refresh_view_combo()
-        self._show_material(self.view_mat)
-
-    def _refresh_view_combo(self):
-        self.cb_viewmat.blockSignals(True)
-        self.cb_viewmat.clear()
-        for n in self.mresults:
-            self.cb_viewmat.addItem(n)
-        self.cb_viewmat.setCurrentText(self.view_mat)
-        self.cb_viewmat.blockSignals(False)
-        self.cb_viewmat.setVisible(len(self.mresults) > 0)
-        self.lbl_viewmat.setVisible(len(self.mresults) > 0)
-
-    def _on_viewmat(self, _i=0):
-        n = self.cb_viewmat.currentText()
-        if n and n in self.mresults and n != self.view_mat:
-            self._show_material(n)
+        self._show_tab()
 
     def _show_material(self, name: str):
-        self.view_mat = name
+        """Заполняет варианты и показывает раскладку материала активной вкладки."""
         res = self.mresults.get(name, [])
         self.cb_variant.blockSignals(True)
         self.cb_variant.clear()
@@ -435,6 +451,200 @@ class MainWindow(QMainWindow):
             v = min(max(0, self.mvariant.get(name, 0)), len(res) - 1)
             self.cb_variant.setCurrentIndex(v)
             self._on_variant(v)
+
+    def _show_tab(self):
+        """Показывает активную вкладку: раскладку, если она есть, иначе детали."""
+        self._sync_tabbar()
+        has = bool(self.mresults.get(self.cur_mat))
+        self.act_sheet.setEnabled(has)
+        self.act_dxf.setEnabled(bool(self.mresults))
+        self.act_svg.setEnabled(bool(self.mresults))
+        if has:
+            self._show_material(self.cur_mat)
+            self.act_sheet.setChecked(True)
+            self.act_parts.setChecked(False)
+        else:
+            for cb in (self.cb_variant, self.cb_sheet):
+                cb.blockSignals(True)
+                cb.clear()
+                cb.blockSignals(False)
+            self.stats.setText("")
+            self.act_sheet.setChecked(False)
+            self.act_parts.setChecked(True)
+            self.canvas.show_groups(self._tab_groups())
+
+    # ------------------------------------------------------------ вкладки
+    def _build_menu_row(self) -> QWidget:
+        """Строка над окном: меню, сразу за ним вкладки материалов и кнопка «+»."""
+        from PySide6.QtWidgets import QMenuBar, QTabBar
+        row = QWidget()
+        lay = QHBoxLayout(row)
+        lay.setContentsMargins(0, 0, 10, 0)
+        lay.setSpacing(6)
+        self._mb = QMenuBar()
+        self._mb.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Preferred)
+        lay.addWidget(self._mb)
+        lay.addSpacing(10)
+        self.tabbar = QTabBar()
+        self.tabbar.setExpanding(False)
+        self.tabbar.setDrawBase(False)
+        self.tabbar.setMovable(False)
+        self.tabbar.setUsesScrollButtons(True)
+        self.tabbar.setElideMode(Qt.ElideRight)
+        self.tabbar.setFocusPolicy(Qt.NoFocus)
+        self.tabbar.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tabbar.customContextMenuRequested.connect(self._tab_menu)
+        self.tabbar.currentChanged.connect(self._on_tab_changed)
+        self.tabbar.tabBarClicked.connect(lambda _i: None)
+        lay.addWidget(self.tabbar)
+        self.btn_addtab = QToolButton()
+        self.btn_addtab.setObjectName("TabAdd")
+        self.btn_addtab.setText("+")
+        self.btn_addtab.setToolTip("Новая вкладка: ещё один материал со своим листом и своим списком деталей")
+        self.btn_addtab.setCursor(Qt.PointingHandCursor)
+        self.btn_addtab.setFocusPolicy(Qt.NoFocus)
+        self.btn_addtab.clicked.connect(self._add_tab)
+        lay.addWidget(self.btn_addtab)
+        lay.addStretch(1)
+        return row
+
+    def _fit_menubar(self):
+        self._mb.setFixedWidth(self._mb.sizeHint().width() + 14)
+
+    def _sync_tabbar(self):
+        if not hasattr(self, "tabbar"):
+            return
+        self._tabs_busy = True
+        tb = self.tabbar
+        while tb.count() > len(self.tabs):
+            tb.removeTab(tb.count() - 1)
+        while tb.count() < len(self.tabs):
+            tb.addTab("")
+        for i, name in enumerate(self.tabs):
+            m = self.library.find(name)
+            done = bool(self.mresults.get(name))
+            tb.setTabText(i, ("✓ " if done else "") + name)
+            tb.setTabToolTip(i, (m.title if m else name) + ("\n" + T("раскладка готова") if done else ""))
+            btn = QToolButton()
+            btn.setObjectName("TabClose")
+            btn.setText("✕")
+            btn.setToolTip(T("Закрыть вкладку"))
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.clicked.connect(lambda _c=False, b=btn: self._close_tab(self._tab_of_button(b)))
+            tb.setTabButton(i, tb.ButtonPosition.RightSide, btn)
+        if self.cur_mat in self.tabs:
+            tb.setCurrentIndex(self.tabs.index(self.cur_mat))
+        self._tabs_busy = False
+        self.btn_addtab.setEnabled(not self._busy)
+
+    def _tab_of_button(self, btn) -> int:
+        for i in range(self.tabbar.count()):
+            if self.tabbar.tabButton(i, self.tabbar.ButtonPosition.RightSide) is btn:
+                return i
+        return -1
+
+    def _on_tab_changed(self, i: int):
+        if self._tabs_busy or not (0 <= i < len(self.tabs)) or self.tabs[i] == self.cur_mat:
+            return
+        if self._busy:
+            self._sync_tabbar()
+            return
+        self.cur_mat = self.tabs[i]
+        self.project.default_material = self.cur_mat
+        self._fill_mat_combos()
+        self._fill_table()
+        self._show_tab()
+
+    def _add_tab(self):
+        if self._busy:
+            return
+        menu = QMenu(self)
+        free = 0
+        for grp, ms in self.library.groups.items():
+            avail = [m for m in ms if m.name not in self.tabs]
+            if not avail:
+                continue
+            sub = menu.addMenu(grp) if len(self.library.groups) > 1 else menu
+            for m in avail:
+                free += 1
+                sub.addAction(f"{m.name} · {m.width:.0f}×{m.height:.0f}").triggered.connect(
+                    lambda _c=False, n=m.name: self._open_tab(n))
+        if not free:
+            QMessageBox.information(self, T("Новая вкладка"), T("Все материалы из списка уже открыты. "
+                                    "Добавьте материал: «Материалы → Списки материалов…»."))
+            return
+        menu.addSeparator()
+        menu.addAction(T("Списки материалов…")).triggered.connect(self.open_materials)
+        menu.exec(self.btn_addtab.mapToGlobal(self.btn_addtab.rect().bottomLeft()))
+
+    def _open_tab(self, name: str):
+        if name not in self.tabs:
+            self.tabs.append(name)
+        self.cur_mat = name
+        self.project.default_material = name
+        self._fill_mat_combos()
+        self._fill_table()
+        self._show_tab()
+        self.statusBar().showMessage(T("Новые файлы будут добавляться в материал") + f": {name}")
+
+    def _tab_menu(self, pos):
+        i = self.tabbar.tabAt(pos)
+        if i < 0:
+            return
+        menu = QMenu(self)
+        menu.addAction(T("Закрыть вкладку")).triggered.connect(lambda: self._close_tab(i))
+        menu.exec(self.tabbar.mapToGlobal(pos))
+
+    def _close_tab(self, i: int):
+        if self._busy or not (0 <= i < len(self.tabs)):
+            return
+        if len(self.tabs) == 1:
+            QMessageBox.information(self, T("Вкладка"), T("Последнюю вкладку закрыть нельзя."))
+            return
+        name = self.tabs[i]
+        idxs = [k for k, (_sf, g) in enumerate(self.entries) if self._mat_of(g) == name]
+        target = self.tabs[i + 1] if i + 1 < len(self.tabs) else self.tabs[i - 1]
+        if idxs:
+            box = QMessageBox(self)
+            box.setWindowTitle(T("Закрыть вкладку"))
+            box.setText(f"«{name}»: {len(idxs)} {T('поз.')}")
+            b_move = box.addButton(T("Перенести в") + f" «{target}»", QMessageBox.AcceptRole)
+            b_del = box.addButton(T("Удалить позиции"), QMessageBox.DestructiveRole)
+            box.addButton(T("Отмена"), QMessageBox.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is b_move:
+                for k in idxs:
+                    self.entries[k][1].material = target
+                self.mresults.pop(target, None)
+            elif clicked is b_del:
+                for k in idxs:
+                    self.project.remove_group(self.entries[k][1])
+            else:
+                return
+        self.mresults.pop(name, None)
+        self.mvariant.pop(name, None)
+        self.tabs.pop(i)
+        if self.cur_mat == name:
+            self.cur_mat = target
+            self.project.default_material = target
+        self._fill_mat_combos()
+        self.refresh_all()
+        self._show_tab()
+
+    def _ensure_tabs(self):
+        """Вкладка есть у каждого материала, который используется позициями; хотя бы одна вкладка всегда открыта."""
+        for _sf, g in self.entries:
+            g.material = self._mat_of(g)
+            if g.material and g.material not in self.tabs:
+                self.tabs.append(g.material)
+        if not self.tabs:
+            first = self.library.first()
+            self.tabs = [first.name] if first else []
+        if self.cur_mat not in self.tabs and self.tabs:
+            self.cur_mat = self.tabs[0]
+            self.project.default_material = self.cur_mat
 
     def _apply_theme(self):
         colors = apply_theme(QApplication.instance(), self.theme_mode)
@@ -504,7 +714,7 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- меню и язык
     def _build_menu(self):
-        mb = self.menuBar()
+        mb = self._mb
         m = mb.addMenu("Файл")
         for a in (self.act_open, self.act_save, self.act_saveas):
             m.addAction(a)
@@ -582,7 +792,7 @@ class MainWindow(QMainWindow):
             hasattr(self.sp_count.parentWidget().layout(), "labelForField") else None
         if lab is not None:
             lab._noi18n = True
-            lab.setText(T("Лимит листов (комплекты)") if on else T("Количество листов"))
+            lab.setText(T("Лимит (комплекты)") if on else T("Лимит листов"))
         if on:
             self.statusBar().showMessage(T("Комплект: количество в таблице — деталей в одном комплекте. Задайте лимит листов; "
                                            "число комплектов программа подберёт по максимальному КИМ."))
@@ -622,6 +832,8 @@ class MainWindow(QMainWindow):
     def _apply_lang(self):
         set_lang(self.lang)
         retranslate(self)
+        if hasattr(self, "_mb"):
+            QTimer.singleShot(0, self._fit_menubar)
         for code, a in getattr(self, "act_langs", {}).items():
             a.setChecked(code == self.lang)
         if self.results:
@@ -822,7 +1034,6 @@ class MainWindow(QMainWindow):
         self.table.setTextElideMode(Qt.ElideMiddle)
         self.table.itemChanged.connect(self._on_item_changed)
         self.table.itemSelectionChanged.connect(self._on_table_selection)
-        self.table.cellClicked.connect(self._on_cell_clicked)
         self.table.setContextMenuPolicy(Qt.CustomContextMenu)
         self.table.customContextMenuRequested.connect(self._table_menu)
         QShortcut(QKeySequence.Delete, self.table, activated=self.remove_group, context=Qt.WidgetShortcut)
@@ -886,15 +1097,6 @@ class MainWindow(QMainWindow):
             b.clicked.connect(act.trigger)
             bar.addWidget(b)
         bar.addSpacing(8)
-        self.lbl_viewmat = QLabel("Материал:")
-        self.cb_viewmat = QComboBox()
-        self.cb_viewmat.setMinimumContentsLength(14)
-        self.cb_viewmat.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.cb_viewmat.currentIndexChanged.connect(self._on_viewmat)
-        self.lbl_viewmat.setVisible(False)
-        self.cb_viewmat.setVisible(False)
-        bar.addWidget(self.lbl_viewmat)
-        bar.addWidget(self.cb_viewmat)
         bar.addWidget(QLabel("Вариант:"))
         self.cb_variant = QComboBox()
         self.cb_variant.setMinimumWidth(260)
@@ -954,7 +1156,7 @@ class MainWindow(QMainWindow):
         self.sp_h = _dspin(10, 20000, 2070)
         self.sp_count = QSpinBox()
         self.sp_count.setRange(0, 1000)
-        self.sp_count.setSpecialValueText("сколько потребуется")
+        self.sp_count.setSpecialValueText("сколько нужно")
         self.sp_count.setToolTip("Лимит листов. 0 — сколько потребуется. В режиме «комплект» с пустым числом комплектов\n"
                                  "программа подберёт максимум комплектов, которые влезут в этот лимит.")
         self.sp_margin = _dspin(0, 500, 10)
@@ -979,13 +1181,13 @@ class MainWindow(QMainWindow):
         form.addRow("Длина листа (X)", self.sp_w)
         form.addRow("Ширина листа (Y)", self.sp_h)
         self.cb_tex = QComboBox()
-        self.cb_tex.addItems(["Горизонтально (вдоль длины)", "Вертикально (вдоль ширины)"])
+        self.cb_tex.addItems(["Вдоль длины", "Вдоль ширины"])
         self.cb_tex.setToolTip("Куда направлены волокна на листе. Волокна детали идут вдоль её нарисованной оси X\n"
                                "(как в БАЗИС-Мебельщик), поэтому при «Вертикально» такие детали укладываются повёрнутыми на 90°.")
-        form.addRow("Направление текстуры", self.cb_tex)
-        form.addRow("Количество листов", self.sp_count)
+        form.addRow("Текстура листа", self.cb_tex)
+        form.addRow("Лимит листов", self.sp_count)
         form.addRow("Отступ от края", self.sp_margin)
-        form.addRow("Расстояние между деталями", self.sp_gap)
+        form.addRow("Зазор между деталями", self.sp_gap)
         form.addRow("Диаметр фрезы", self.sp_tool)
         for sw in (self.sp_w, self.sp_h, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_count):
             sw.valueChanged.connect(self._panel_changed)
@@ -1015,7 +1217,7 @@ class MainWindow(QMainWindow):
         self.sp_simp.setToolTip("При сохранении в DXF/SVG прямые участки из множества точек сливаются в одну линию,\n"
                                 "плавные кривые заменяются несколькими кривыми Безье. Допуск отклонения формы.\n"
                                 "Меньше значение — больше точек. «Без упрощения» — все исходные точки.")
-        form.addRow("Упрощение при сохранении", self.sp_simp)
+        form.addRow("Упрощение DXF", self.sp_simp)
         self.sp_var = QSpinBox()
         self.sp_var.setRange(1, 10)
         self.sp_var.setValue(6)
@@ -1056,11 +1258,22 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.report)
         lay.addStretch(1)
 
+        for cb in (self.cb_tex, self.cb_acc, self.cb_curmat):
+            cb.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            cb.setMinimumContentsLength(9)
+        for sp in (self.sp_w, self.sp_h, self.sp_count, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_simp, self.sp_var,
+                   self.sp_workers, self.join_tol, self.flat_tol):
+            sp.setMinimumWidth(70)
+        for fl in inner.findChildren(QFormLayout):
+            fl.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            fl.setVerticalSpacing(6)
+            fl.setHorizontalSpacing(8)
+        inner.setMinimumWidth(0)
         sa = QScrollArea()
         sa.setObjectName("RightScroll")
         sa.setWidgetResizable(True)
         sa.setWidget(inner)
-        sa.setMinimumWidth(380)
+        sa.setMinimumWidth(340)
         sa.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         return sa
 
@@ -1214,10 +1427,11 @@ class MainWindow(QMainWindow):
             self.project.default_material = self.cur_mat
             for _sf, g in self.entries:
                 g.material = self._mat_of(g)
-            used = {g.material for _sf, g in self.entries} | {self.cur_mat} | set(self.mresults)
+            used = {g.material for _sf, g in self.entries} | set(self.tabs) | set(self.mresults)
             mats = [m for m in self.library.all() if m.name in used]
             save_project(path, self.project, self._settings(), self.mresults or None, dict(self.mvariant),
-                         {"simplify": self.sp_simp.value(), "snap": self.sp_snap.value()}, __version__, mats)
+                         {"simplify": self.sp_simp.value(), "snap": self.sp_snap.value(), "tabs": list(self.tabs),
+                          "tab": self.cur_mat}, __version__, mats)
         except Exception:  # noqa: BLE001
             QMessageBox.critical(self, "Ошибка сохранения проекта", traceback.format_exc())
             return
@@ -1252,6 +1466,14 @@ class MainWindow(QMainWindow):
         self.cur_mat = self.project.default_material if self.library.find(self.project.default_material) else \
             (self.library.first().name if self.library.first() else "")
         self.project.default_material = self.cur_mat
+        ui = data["ui"]
+        self.tabs = [n for n in ui.get("tabs", []) if self.library.find(n) is not None]
+        want = ui.get("tab")
+        if want and self.library.find(want) is not None:
+            self.cur_mat = want
+            self.project.default_material = want
+        if self.cur_mat not in self.tabs:
+            self.tabs.insert(0, self.cur_mat)
         self._fill_mat_combos()
         if s.free_rotation:
             self.chk_texture.setChecked(False)
@@ -1277,7 +1499,6 @@ class MainWindow(QMainWindow):
         self.refresh_all()
         mres = {n: r for n, r in data["mresults"].items() if r}
         if mres:
-            self._job_only = None
             self._set_loaded_results(mres, data["mvariants"])
         self._proj_path = path
         self.setWindowTitle(f"{APP_NAME} {__version__} — {os.path.basename(path)}")
@@ -1289,14 +1510,12 @@ class MainWindow(QMainWindow):
     def _set_loaded_results(self, mres: dict, mvar: dict):
         self.mresults = dict(mres)
         self.mvariant = {n: int(mvar.get(n, 0)) for n in mres}
-        self.view_mat = next(iter(self.mresults))
-        self._refresh_view_combo()
-        self.act_sheet.setEnabled(True)
-        self._show_material(self.view_mat)
-        self.act_sheet.setChecked(True)
-        self.act_parts.setChecked(False)
-        self.act_dxf.setEnabled(True)
-        self.act_svg.setEnabled(True)
+        if self.cur_mat not in self.mresults:
+            self.cur_mat = next(iter(self.mresults))
+            self.project.default_material = self.cur_mat
+            self._fill_mat_combos()
+            self._fill_table()
+        self._show_tab()
 
     def _sync_options(self):
         self.project.options = ImportOptions(flatten_tol=self.flat_tol.value(), join_tol=self.join_tol.value(),
@@ -1323,67 +1542,26 @@ class MainWindow(QMainWindow):
             hint.setFlags(Qt.NoItemFlags)
             self.file_list.addItem(hint)
         self.entries = self.project.entries()
+        self._ensure_tabs()
+        self._sync_tabbar()
         self._fill_table()
         self._fill_report()
         if self.act_sheet.isChecked() and self.results:
             return
         self.act_parts.setChecked(True)
-        self.canvas.show_groups([g for _, g in self.entries])
-
-    def _sections(self) -> list[tuple[str, list[int]]]:
-        """[(материал, [номера позиций])] в порядке библиотеки; материалы без позиций не показываются."""
-        by: dict[str, list[int]] = {}
-        for k, (_sf, g) in enumerate(self.entries):
-            by.setdefault(self._mat_of(g), []).append(k)
-        order = [m.name for m in self.library.all() if m.name in by]
-        return [(n, by[n]) for n in order]
+        self.canvas.show_groups(self._tab_groups())
 
     def _fill_table(self):
         assign_numbers([g for _, g in self.entries])
-        sections = self._sections()
+        idxs = self._tab_idx()
         self.table.blockSignals(True)
         self.table.clearSelection()
-        self.table.clearSpans()
         self.table.setRowCount(0)
-        self._row_entry = []
-        self._entry_row = {}
-        self._hdr_names: dict[int, str] = {}
-        for name, idxs in sections:
-            self._row_entry.append(None)
-            for k in idxs:
-                self._row_entry.append(k)
-        self.table.setRowCount(len(self._row_entry))
-        bold = QFont(self.table.font())
-        bold.setBold(True)
-        for r, k in enumerate(self._row_entry):
-            if k is None:
-                continue
-            self._entry_row[k] = r
-        r = 0
-        for name, idxs in sections:
-            m = self.library.find(name)
-            open_ = name not in self._collapsed
-            pcs = sum(self.entries[k][1].qty for k in idxs if self.entries[k][1].enabled)
-            size = f"  ·  {m.width:.0f}×{m.height:.0f}" if m else ""
-            head = QTableWidgetItem(f"{'▾' if open_ else '▸'}  {name}{size}  —  {len(idxs)} {T('поз.')}, {pcs} {T('шт.')}")
-            head.setFlags(Qt.ItemIsEnabled)
-            head.setFont(bold)
-            head.setBackground(QBrush(self.table.palette().midlight()))
-            head.setToolTip(T("Щёлкните, чтобы свернуть или развернуть список материала"))
-            if m is not None:
-                try:
-                    head.setIcon(QIcon(self._look(m)[0].scaled(18, 18, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)))
-                except Exception:  # noqa: BLE001
-                    pass
-            self.table.setItem(r, 0, head)
-            self.table.setSpan(r, 0, 1, self.table.columnCount())
-            self.table.setRowHeight(r, 30)
-            self._hdr_names[r] = name
-            for k in idxs:
-                r += 1
-                self._fill_row(r, k)
-                self.table.setRowHidden(r, not open_)
-            r += 1
+        self._row_entry = list(idxs)
+        self._entry_row = {k: r for r, k in enumerate(idxs)}
+        self.table.setRowCount(len(idxs))
+        for r, k in enumerate(idxs):
+            self._fill_row(r, k)
         self.table.blockSignals(False)
         retranslate(self.table)
         self._update_totals()
@@ -1431,16 +1609,6 @@ class MainWindow(QMainWindow):
         hl.addWidget(ck)
         self.table.setCellWidget(r, COL_GRAIN, holder)
 
-    def _on_cell_clicked(self, row: int, _col: int):
-        name = getattr(self, "_hdr_names", {}).get(row)
-        if name is None:
-            return
-        if name in self._collapsed:
-            self._collapsed.discard(name)
-        else:
-            self._collapsed.add(name)
-        self._fill_table()
-
     def _table_menu(self, pos):
         rows = self._selected_rows()
         menu = QMenu(self)
@@ -1449,13 +1617,13 @@ class MainWindow(QMainWindow):
             for grp, ms in self.library.groups.items():
                 gm = sub.addMenu(grp) if len(self.library.groups) > 1 else sub
                 for m in ms:
-                    a = gm.addAction(m.name)
-                    a.triggered.connect(lambda _c=False, n=m.name: self._set_material(rows, n))
+                    if m.name == self.cur_mat:
+                        continue
+                    gm.addAction(m.name).triggered.connect(lambda _c=False, n=m.name: self._set_material(rows, n))
             menu.addSeparator()
             menu.addAction(T("Удалить позицию"), self.remove_group)
-        menu.addAction(T("Развернуть все"), lambda: (self._collapsed.clear(), self._fill_table()))
-        menu.addAction(T("Свернуть все"), lambda: (self._collapsed.update(n for n, _ in self._sections()), self._fill_table()))
-        menu.exec(self.table.viewport().mapToGlobal(pos))
+        if not menu.isEmpty():
+            menu.exec(self.table.viewport().mapToGlobal(pos))
 
     def _fill_report(self):
         lines = []
@@ -1467,12 +1635,13 @@ class MainWindow(QMainWindow):
         self.report.setHtml("<br>".join(lines) if lines else "Файлы не добавлены.")
 
     def _update_totals(self):
-        pcs = sum(g.qty for _, g in self.entries if g.enabled)
-        area = sum(g.qty * g.area for _, g in self.entries if g.enabled)
+        gl = self._tab_groups()
+        pcs = sum(g.qty for g in gl if g.enabled)
+        area = sum(g.qty * g.area for g in gl if g.enabled)
         self.total_label.setText(f"К раскладке: {pcs} шт., общая площадь {area / 1e6:.3f} м²")
 
     def _set_all(self, on: bool):
-        for _sf, g in self.entries:
+        for g in self._tab_groups():
             g.enabled = on
         self._fill_table()
         self.canvas.refresh_styles()
@@ -1495,7 +1664,9 @@ class MainWindow(QMainWindow):
             if sf in self.project.files:
                 self.file_list.setCurrentRow(self.project.files.index(sf))    # «Выкинь файл» работает по выбранной позиции
         if rows and self.act_parts.isChecked():
-            self.canvas.select_group(rows[0])
+            idx = self._tab_idx()
+            if rows[0] in idx:
+                self.canvas.select_group(idx.index(rows[0]))
 
     def _on_canvas_edit(self, msg: str):
         self.statusBar().showMessage(msg)
@@ -1511,23 +1682,16 @@ class MainWindow(QMainWindow):
             self.cb_sheet.blockSignals(False)
 
     def _on_canvas_group(self, gi: int):
-        if self.act_sheet.isChecked():                      # на листе номер — внутри списка деталей материала
-            gl = self._groups_of(self.view_mat)
-            if not 0 <= gi < len(gl):
-                return
-            gi = next((k for k, (_sf, g) in enumerate(self.entries) if g is gl[gi]), -1)
-        r = self._entry_row.get(gi)
+        idx = self._tab_idx()
+        if not 0 <= gi < len(idx):                     # и на листе, и среди деталей номер — внутри вкладки
+            return
+        r = self._entry_row.get(idx[gi])
         if r is None:
             return
-        if self.table.isRowHidden(r):
-            self._collapsed.discard(self._mat_of(self.entries[gi][1]))
-            self._fill_table()
-            r = self._entry_row.get(gi)
         self.table.blockSignals(True)
         self.table.selectRow(r)
         self.table.blockSignals(False)
 
-    # ------------------------------------------------------------ раскладка
     def _settings(self) -> SheetSettings:
         return SheetSettings(
             width=self.sp_w.value(), height=self.sp_h.value(), count=self.sp_count.value(),
@@ -1547,13 +1711,53 @@ class MainWindow(QMainWindow):
         self.btn_run.setText(self.tx("busy") if busy else self.tx("run"))
         self.btn_stop.setEnabled(busy)
         self.progress.setVisible(busy)
+        if hasattr(self, "tabbar"):
+            self.tabbar.setEnabled(not busy)
+            self.btn_addtab.setEnabled(not busy)
 
     def run_nesting(self, *_args):
         try:
-            self._run_nesting(None, None)
+            only = self._ask_tabs()
+            if only is None:
+                return
+            self._run_nesting(None, None, only=only)
         except Exception:  # noqa: BLE001
             self._set_busy(False)
             QMessageBox.critical(self, "Ошибка запуска раскладки", traceback.format_exc())
+
+    def _ask_tabs(self):
+        """Какие вкладки раскладывать. Одна вкладка с деталями — спрашивать не нужно (возвращает None = все)."""
+        info = []
+        for name in self.tabs:
+            gl = self._groups_of(name)
+            pos = [g for g in gl if g.enabled and g.qty > 0]
+            if pos:
+                info.append((name, len(pos), sum(g.qty for g in pos)))
+        if len(info) < 2:
+            return set() if not info else {info[0][0]}
+        dlg = QDialog(self)
+        dlg.setWindowTitle(T("Какие листы раскладывать"))
+        lay = QVBoxLayout(dlg)
+        lay.addWidget(QLabel(T("Отметьте вкладки (материалы), для которых нужна раскладка:")))
+        boxes = []
+        for name, npos, npcs in info:
+            m = self.library.find(name)
+            size = f" · {m.width:.0f}×{m.height:.0f}" if m else ""
+            ck = QCheckBox(f"{name}{size} — {npos} {T('поз.')}, {npcs} {T('шт.')}"
+                           + ("  ✓" if self.mresults.get(name) else ""))
+            ck.setChecked(True)
+            lay.addWidget(ck)
+            boxes.append((name, ck))
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        lay.addWidget(bb)
+        if dlg.exec() != QDialog.Accepted:
+            return None
+        chosen = {n for n, ck in boxes if ck.isChecked()}
+        if not chosen:
+            return None
+        return chosen
 
     def renest_around(self):
         """Перераскладка материала, который показан: замороженные детали остаются на местах, детали с заблокированным
@@ -1573,9 +1777,9 @@ class MainWindow(QMainWindow):
                                       lock_rot=p.lock_rot, gid=p.gid))
                 elif p.lock_rot:
                     locked.append(dict(gi=p.group_index, angle=p.angle, flip=p.flip, gid=p.gid))
-        self._run_nesting(fixed, locked, only=self.view_mat)
+        self._run_nesting(fixed, locked, only={self.cur_mat})
 
-    def _run_nesting(self, fixed=None, locked=None, only: str | None = None):
+    def _run_nesting(self, fixed=None, locked=None, only: set | None = None):
         """Раскладка по материалам: для каждого материала со включёнными деталями — своё задание со своим листом."""
         if self._busy:
             return
@@ -1585,8 +1789,8 @@ class MainWindow(QMainWindow):
             g.material = self._mat_of(g)
         base = self._settings()
         jobs = []
-        for name, _idx in self._sections():
-            if only is not None and name != only:
+        for name in self.tabs:
+            if only is not None and name not in only:
                 continue
             gl = self._groups_of(name)
             if not any(g.enabled and g.qty > 0 for g in gl):
@@ -1600,7 +1804,6 @@ class MainWindow(QMainWindow):
         if not jobs:
             QMessageBox.information(self, "Раскладка", self.tx("no_parts"))
             return
-        self._job_only = only
         self.progress.setValue(0)
         self._set_busy(True)
         self.statusBar().showMessage(self.tx("status_run"))
@@ -1627,23 +1830,15 @@ class MainWindow(QMainWindow):
 
     def _on_done(self, data: dict):
         self._set_busy(False)
-        if self._job_only is None:
-            self.mresults = dict(data)
-            self.mvariant = {}
-        else:
-            self.mresults.update(data)
-            for n in data:
-                self.mvariant[n] = 0
-        if self.view_mat not in self.mresults or self._job_only is None:
-            self.view_mat = next(iter(self.mresults), "")
-        self._job_only = None
-        self._refresh_view_combo()
-        self.act_sheet.setEnabled(True)
-        self._show_material(self.view_mat)
-        self.act_sheet.setChecked(True)
-        self.act_parts.setChecked(False)
-        self.act_dxf.setEnabled(True)
-        self.act_svg.setEnabled(True)
+        self.mresults.update(data)
+        for n in data:
+            self.mvariant[n] = 0
+        if self.cur_mat not in data:
+            self.cur_mat = next(iter(data))
+            self.project.default_material = self.cur_mat
+            self._fill_mat_combos()
+            self._fill_table()
+        self._show_tab()
         ks = getattr(self.worker, "kits_used", {}) if self.worker else {}
         extra = ""
         if ks:
@@ -1653,8 +1848,6 @@ class MainWindow(QMainWindow):
     def _clear_results(self):
         self.mresults = {}
         self.mvariant = {}
-        self.view_mat = ""
-        self._refresh_view_combo()
         self.cb_variant.blockSignals(True)
         self.cb_variant.clear()
         self.cb_variant.blockSignals(False)
@@ -1667,6 +1860,7 @@ class MainWindow(QMainWindow):
         self.act_parts.setChecked(True)
         self.act_dxf.setEnabled(False)
         self.act_svg.setEnabled(False)
+        self._sync_tabbar()
 
     @staticmethod
     def _file_part(name: str) -> str:
@@ -1739,7 +1933,7 @@ class MainWindow(QMainWindow):
     def show_parts_view(self):
         self.act_parts.setChecked(True)
         self.act_sheet.setChecked(False)
-        self.canvas.show_groups([g for _, g in self.entries])
+        self.canvas.show_groups(self._tab_groups())
 
     def show_sheet_view(self):
         self.act_sheet.setChecked(True)

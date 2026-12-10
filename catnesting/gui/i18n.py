@@ -193,3 +193,21 @@ EN.update({
         "Material whose parameters are shown below; new files are added to it.\nEach material has its own sheet size, margins, sheet limit and grain direction.",
     "Списки материалов: группы, цвета и текстуры (Ctrl+M)": "Material lists: groups, colours and textures (Ctrl+M)",
 })
+
+EN.update({
+    "Вдоль длины": "Along length", "Вдоль ширины": "Along width", "Текстура листа": "Sheet grain",
+    "Лимит листов": "Sheet limit", "Лимит (комплекты)": "Limit (kits)", "Зазор между деталями": "Gap between parts",
+    "Упрощение DXF": "DXF simplify", "сколько нужно": "as needed",
+    "Материал вкладки": "Tab material", "Перенесено в материал": "Moved to material",
+    "раскладка готова": "layout ready", "Закрыть вкладку": "Close tab", "Новая вкладка": "New tab", "Вкладка": "Tab",
+    "Последнюю вкладку закрыть нельзя.": "The last tab cannot be closed.",
+    "Все материалы из списка уже открыты. Добавьте материал: «Материалы → Списки материалов…».":
+        "All materials are already open. Add one via Materials → Material lists….",
+    "Этот материал уже открыт в другой вкладке. Перенесите позиции туда правой кнопкой: «Перенести в материал».":
+        "This material is already open in another tab. Move items there with right-click → Move to material.",
+    "Перенести в": "Move to", "Удалить позиции": "Delete items", "Отмена": "Cancel",
+    "Какие листы раскладывать": "Which sheets to nest",
+    "Отметьте вкладки (материалы), для которых нужна раскладка:": "Tick the tabs (materials) to nest:",
+    "Новая вкладка: ещё один материал со своим листом и своим списком деталей":
+        "New tab: another material with its own sheet and parts list",
+})

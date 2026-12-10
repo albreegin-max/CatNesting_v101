@@ -1,6 +1,6 @@
 [Setup]
 AppName=CatNesting
-AppVersion=0.10.2
+AppVersion=0.11.0
 DefaultDirName={autopf}\CatNesting
 DefaultGroupName=CatNesting
 SetupIconFile=assets\CatNesting.ico

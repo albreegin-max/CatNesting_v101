@@ -56,6 +56,17 @@ QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 6px; color:
 QMenuBar { background: transparent; padding: 4px 8px 0 8px; }
 QMenuBar::item { background: transparent; padding: 6px 12px; border-radius: 10px; }
 QMenuBar::item:selected { background: @hover; }
+QTabBar { background: transparent; }
+QTabBar::tab { background: @card2; color: @text; border: none; border-radius: 11px; padding: 6px 8px 6px 14px;
+    margin: 5px 3px 2px 3px; font-weight: 600; }
+QTabBar::tab:selected { background: @accent; color: @onacc; }
+QTabBar::tab:hover:!selected { background: @hover; }
+QTabBar QToolButton#TabClose { background: transparent; border: none; border-radius: 8px; padding: 0 5px; font-size: 11px;
+    font-weight: 700; color: @sub; }
+QTabBar QToolButton#TabClose:hover { background: @press; color: @text; }
+QToolButton#TabAdd { background: @card2; border: none; border-radius: 11px; padding: 3px 11px; margin-top: 3px;
+    font-size: 16px; font-weight: 800; }
+QToolButton#TabAdd:hover { background: @accent; color: @onacc; }
 QMenu { background: @card; border: 1px solid @border; border-radius: 12px; padding: 6px; }
 QMenu::item { padding: 7px 26px 7px 14px; border-radius: 8px; }
 QMenu::item:selected { background: @sel; color: @text; }
