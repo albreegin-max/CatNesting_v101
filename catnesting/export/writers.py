@@ -57,6 +57,17 @@ def sheet_extras(sheet, simplify: float = 0.0):
     return out
 
 
+def sheet_drills(sheet, simplify: float = 0.0):
+    """[(слой, сегменты, замкнут)] — сверловка и пазы неполной глубины в координатах листа (слой = исходный Z_<D>_<H>)."""
+    out = []
+    for p in sheet.placed:
+        for segs, closed, layer in getattr(p.part, "drills", []):
+            if simplify > 0 and not (closed and len(segs) == 1):
+                segs = simplify_loop(segs, simplify) if closed else simplify_open(segs, simplify)
+            out.append((layer, [s.transformed(p.matrix) for s in segs], closed))
+    return out
+
+
 def _det(s: EllipseSeg) -> float:
     return float(s.u[0] * s.v[1] - s.u[1] * s.v[0])
 
@@ -206,6 +217,8 @@ class _Dxf:
             bulges.append(0.0)
         self.polyline(layer, verts, bulges, closed)
 
+    extra_layers: dict = {}
+
     def text(self, width: float, height: float) -> str:
         head = ["0\nSECTION\n2\nHEADER", "9\n$ACADVER\n1\nAC1009", "9\n$INSUNITS\n70\n4",
                 f"9\n$EXTMIN\n10\n0.0\n20\n0.0\n30\n0.0", f"9\n$EXTMAX\n10\n{width:.3f}\n20\n{height:.3f}\n30\n0.0",
@@ -213,8 +226,8 @@ class _Dxf:
                 "0\nTABLE\n2\nLTYPE\n70\n1",
                 "0\nLTYPE\n2\nCONTINUOUS\n70\n0\n3\nSolid line\n72\n65\n73\n0\n40\n0.0",
                 "0\nENDTAB",
-                f"0\nTABLE\n2\nLAYER\n70\n{len(LAYERS)}"]
-        for name, color in LAYERS.items():
+                f"0\nTABLE\n2\nLAYER\n70\n{len(LAYERS) + len(self.extra_layers)}"]
+        for name, color in {**LAYERS, **self.extra_layers}.items():
             head.append(f"0\nLAYER\n2\n{name}\n70\n0\n62\n{color}\n6\nCONTINUOUS")
         head += ["0\nENDTAB", "0\nENDSEC", "0\nSECTION\n2\nENTITIES"]
         return "\n".join(head + self.lines + ["0\nENDSEC", "0\nEOF"]) + "\n"
@@ -232,6 +245,10 @@ def write_dxf(path: str, sheet, include_outline: bool = True, simplify: float = 
         d.loop(layer, segs)
     for segs, closed in sheet_extras(sheet, simplify * 0.6):
         d.loop("ENGRAVE", segs, closed)
+    d.extra_layers = {}
+    for layer, segs, closed in sheet_drills(sheet, simplify * 0.6):
+        d.extra_layers.setdefault(layer, 6)          # слои глубины — пурпурные, имя как в БАЗИС: Z_<D>_<H>
+        d.loop(layer, segs, closed)
     if numbers:
         from ..core.numbering import sheet_labels
         for x, y, h, txt in sheet_labels(sheet):
@@ -286,6 +303,9 @@ def write_svg(path: str, sheet, include_outline: bool = True, simplify: float = 
         groups[layer].append(_svg_loop([s.transformed(flip) for s in segs], stol))
     for segs, closed in sheet_extras(sheet, simplify * 0.6):
         groups["ENGRAVE"].append(_svg_loop([s.transformed(flip) for s in segs], stol, closed))
+    drills: dict = {}
+    for layer, segs, closed in sheet_drills(sheet, simplify * 0.6):
+        drills.setdefault(layer, []).append(_svg_loop([s.transformed(flip) for s in segs], stol, closed))
     rows = ['<?xml version="1.0" encoding="UTF-8"?>',
             f'<svg version="1.1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" '
             f'width="{_f(W)}mm" height="{_f(H)}mm" viewBox="0 0 {_f(W)} {_f(H)}">']
@@ -295,6 +315,10 @@ def write_svg(path: str, sheet, include_outline: bool = True, simplify: float = 
     for name, color in (("ENGRAVE", "#00a000"), ("CUT_INNER", "#ff0000"), ("CUT_OUTER", "#000000")):
         rows.append(f'  <g id="{name}">')
         rows += [f'    <path d="{d}" style="fill:none;stroke:{color};stroke-width:0.2"/>' for d in groups[name]]
+        rows.append("  </g>")
+    for name, ds in sorted(drills.items()):
+        rows.append(f'  <g id="{name}">')
+        rows += [f'    <path d="{d}" style="fill:none;stroke:#c000c0;stroke-width:0.2"/>' for d in ds]
         rows.append("  </g>")
     if numbers:
         from ..core.numbering import sheet_labels

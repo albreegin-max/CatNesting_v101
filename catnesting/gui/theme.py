@@ -61,6 +61,10 @@ QTabBar::tab { background: @card2; color: @text; border: none; border-radius: 11
     margin: 5px 3px 2px 3px; font-weight: 600; }
 QTabBar::tab:selected { background: @accent; color: @onacc; }
 QTabBar::tab:hover:!selected { background: @hover; }
+QTabBar#ProjTabs::tab { background: transparent; border: 1px solid @border; padding: 4px 6px 4px 12px; margin: 2px 3px 0 3px;
+    font-weight: 700; }
+QTabBar#ProjTabs::tab:selected { background: @card; border: 1px solid @accent; color: @text; }
+QTabBar#ProjTabs::tab:hover:!selected { background: @hover; }
 QTabBar QToolButton#TabClose { background: transparent; border: none; border-radius: 8px; padding: 0 5px; font-size: 11px;
     font-weight: 700; color: @sub; }
 QTabBar QToolButton#TabClose:hover { background: @press; color: @text; }

@@ -55,6 +55,9 @@ class Part:
         self.layer = outer.layer
         # гравировка и линии внутри детали: [(сегменты, замкнут)] — не вырезаются, едут вместе с деталью
         self.extras = extras or []
+        # сверловка и пазы неполной глубины (слои БАЗИС Z_<диаметр>_<глубина>): [(сегменты, замкнут, имя слоя)] —
+        # не вырезаются, едут вместе с деталью и выгружаются в DXF/SVG на своих слоях
+        self.drills: list = []
 
     @property
     def bbox(self):
@@ -90,12 +93,47 @@ class Part:
             round(self.height, 1),
             tuple(sorted(round(h.area, 1) for h in self.holes)),
             len(self.extras),
+            self._drill_sig(),
             round(sum(b[2] - b[0] + b[3] - b[1] for b in (self._ebox(e) for e, _c in self.extras)), 0),
         )
+
+    def _drill_sig(self) -> tuple:
+        if not self.drills:
+            return ()
+        x0, y0 = self.outer.bbox[0], self.outer.bbox[1]
+        out = []
+        for segs, _c, layer in self.drills:
+            b = union_bbox(s.bbox() for s in segs)
+            out.append((layer, round((b[0] + b[2]) / 2 - x0), round((b[1] + b[3]) / 2 - y0)))
+        return tuple(sorted(out))
 
     @staticmethod
     def _ebox(segs):
         return union_bbox(s.bbox() for s in segs)
+
+
+def layer_thickness(layer: str) -> float:
+    """Толщина из имени слоя БАЗИС-Мебельщик: FK_16 / IK_16 / S_16 → 16 мм; нет суффикса-числа — 0."""
+    import re
+    m = re.search(r"[_\-\s](\d+(?:[.,]\d+)?)$", layer or "")
+    return float(m.group(1).replace(",", ".")) if m else 0.0
+
+
+def blind_layers(layers) -> set:
+    """Слои БАЗИС с глухим сверлением: Z_<диаметр>_<глубина>, где глубина меньше толщины детали (из слоёв FK_/IK_/S_<толщина>).
+    Слои пазов NZ_<глубина> — всегда неполная обработка (паз). Сквозные отверстия (Z_10_16 при толщине 16) остаются: они меняют форму детали. Толщина не найдена — ничего не исключается."""
+    import re
+    names = list(layers)
+    ts = [layer_thickness(n) for n in names if re.match(r"(?i)^(FK|IK|S)[_\-\s]\d", n)]
+    t = max([x for x in ts if x > 0], default=0.0)
+    out = {n for n in names if re.match(r"(?i)^NZ[_\-\s]\d+(?:[.,]\d+)?$", n)}     # пазы: NZ_<глубина>
+    if t <= 0:
+        return out
+    for n in names:
+        m = re.match(r"(?i)^Z[_\-\s](\d+(?:[.,]\d+)?)[_\-\s](\d+(?:[.,]\d+)?)$", n)
+        if m and float(m.group(2).replace(",", ".")) < t - 0.01:
+            out.add(n)
+    return out
 
 
 class PartGroup:
@@ -111,6 +149,13 @@ class PartGroup:
         self.source = ""       # имя файла-источника
         self.number = 0        # номер детали (из названия или автоматически)
         self.material = ""     # название материала (из списка материалов)
+        self.block = ""        # имя блока-комплекта (пусто — отдельная деталь)
+        self.auto = False      # количество подбирается автоматически (заполнить свободное место листа)
+        self.edges = (False, False, False, False)   # кромка: верх, низ, лево, право (по рамке детали в исходном чертеже)
+
+    @property
+    def thickness(self) -> float:
+        return layer_thickness(getattr(self.sample.outer, "layer", ""))
 
     @property
     def sample(self) -> Part:

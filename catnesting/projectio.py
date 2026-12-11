@@ -95,7 +95,7 @@ def save_project(path: str, project: Project, settings: SheetSettings, results=N
     doc = {"format": FORMAT, "version": VERSION, "app_version": app_version,
            "settings": dataclasses.asdict(settings), "options": opts, "files": files,
            "materials": [dataclasses.asdict(m) for m in (materials or [])],
-           "default_material": project.default_material, "layouts": layouts, "ui": ui or {}}
+           "default_material": project.default_material, "blocks": project.blocks, "parts_share": project.parts_share, "layouts": layouts, "ui": ui or {}}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(doc, f, ensure_ascii=False)
@@ -131,6 +131,9 @@ def load_project(path: str) -> dict:
         materials = [Material("Основной", "Без группы", settings.width, settings.height, settings.margin, settings.gap,
                               settings.tool_diameter, settings.count, settings.texture_vertical)]
     project = Project()
+    project.blocks = {str(k): {"kits": int(v.get("kits", 1)), "auto": bool(v.get("auto"))}
+                      for k, v in (doc.get("blocks") or {}).items()}
+    project.parts_share = int(doc.get("parts_share", 0) or 0)
     project.default_material = doc.get("default_material") or (materials[0].name if materials else "")
     project.settings = settings
     project.options = options

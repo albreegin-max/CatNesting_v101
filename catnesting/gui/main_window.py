@@ -18,12 +18,14 @@ from PySide6.QtWidgets import (QSizePolicy, QToolButton, QApplication, QCheckBox
 
 from .. import APP_NAME, __version__
 from ..core.materials import Library, Material, default_library
-from ..core.model import ImportOptions
+from ..core.model import ImportOptions, blind_layers
 from ..core.project import Project, SheetSettings
 from ..importer import read_drawing
 from ..core.numbering import assign_numbers
-from ..nesting.engine import compute_stats, nest, nest_kits, verify_result
+from ..nesting.engine import compute_stats, nest, nest_autofill, nest_kits, verify_result
 from .canvas import Canvas
+from .nuke import nuke_pixmap
+from .start_dialog import StartDialog
 from .i18n import T, retranslate, set_lang
 from .theme import apply_theme, history_icon
 
@@ -72,6 +74,22 @@ TEXTS = {
 }
 
 
+class Doc:
+    """Один открытый проект (вкладка проектов): всё, что настроено и рассчитано."""
+
+    def __init__(self, name: str = "Без названия", path: str | None = None):
+        self.name = name
+        self.path = path
+        self.project = Project()
+        self.mresults: dict = {}
+        self.mvariant: dict = {}
+        self.tabs: list[str] = []
+        self.cur_mat = ""
+        self.ui: dict | None = None
+        self.saved_sig = None
+        self.dirty = False
+
+
 def app_icon():
     """Иконка приложения (кот) из встроенных данных."""
     import base64
@@ -90,7 +108,7 @@ def roast_verdict(util: float) -> str:
     return "Слабовато, листы плачут. Разреши вращение, сними текстуру или добавь вариантов."
 
 
-COL_ON, COL_NUM, COL_NAME, COL_QTY, COL_SIZE, COL_ROT, COL_GRAIN = range(7)
+COL_ON, COL_NUM, COL_NAME, COL_QTY, COL_SIZE, COL_ROT, COL_GRAIN, COL_KIT = range(8)
 ROTATIONS = ["Нет", "0°/180°", "Кратно 90°", "Свободно"]
 ACCURACY = [("Быстро (6 мм)", 6.0), ("Нормально (4 мм)", 4.0), ("Точно (2,5 мм)", 2.5)]
 
@@ -107,6 +125,9 @@ class LayersDialog(QDialog):
             it = QListWidgetItem(f"{lname}  ({cnt} объектов)")
             it.setData(Qt.UserRole, lname)
             it.setFlags(it.flags() | Qt.ItemIsUserCheckable)
+            blind = lname in blind_layers(layers)
+            if blind:
+                it.setText(it.text() + "  — глухое сверление: сохраняется, не режется")
             it.setCheckState(Qt.Checked)
             self.lst.addItem(it)
         lay.addWidget(self.lst)
@@ -131,21 +152,59 @@ class NestWorker(QThread):
         super().__init__()
         self.jobs = jobs
         self.kits_used: dict[str, int] = {}
+        self.auto_info: dict[str, dict] = {}
+        self.shared: dict[str, int] = {}
         self._cancel = False
 
     def cancel(self):
         self._cancel = True
+
+    def _share_kits(self, cn):
+        """Блок с «Авто», у которого есть детали в нескольких материалах: число комплектов — наименьшее из тех,
+        что помещаются в каждом материале (иначе изделие не соберётся); дальше блок считается заданным."""
+        self.shared = {}
+        owners: dict = {}
+        for job in self.jobs:
+            for bn, b in (job.get("blocks") or {}).items():
+                if b.get("auto"):
+                    owners.setdefault(bn, []).append(job)
+        names = [bn for bn, js in owners.items() if len(js) > 1]
+        if not names:
+            return
+        kmin: dict = {}
+        for job in self.jobs:
+            mine = [bn for bn in names if bn in (job.get("blocks") or {})]
+            if not mine:
+                continue
+            self.progress.emit(0.0, f"[{job['name']}] подбор общего числа комплектов…")
+            _r, k = nest_autofill(job["groups"], job["settings"], lambda f, m: self.progress.emit(0.0, m), cn,
+                                  job["fixed"], job["locked"], job["blocks"], job.get("share", 0) / 100.0, kits_only=True)
+            for bn in mine:
+                kmin[bn] = min(kmin.get(bn, 10 ** 9), k.get(bn, 0))
+        self.shared = {bn: max(1, kmin[bn]) for bn in kmin}
+        for job in self.jobs:
+            for bn, kk in self.shared.items():
+                if bn in (job.get("blocks") or {}):
+                    job["blocks"][bn] = {"kits": kk, "auto": False}
 
     def run(self):
         try:
             out = {}
             n = len(self.jobs)
             cn = lambda: self._cancel  # noqa: E731
+            self._share_kits(cn)
             for i, job in enumerate(self.jobs):
                 pref = f"[{job['name']}] " if n > 1 else ""
                 cb = lambda f, m, i=i, pref=pref: self.progress.emit((i + f) / n, pref + m)  # noqa: E731
                 st = job["settings"]
-                if st.kit_mode:
+                if job.get("blocks") or any(g.enabled and g.auto for g in job["groups"]):
+                    results, counts = nest_autofill(job["groups"], st, cb, cn, job["fixed"], job["locked"],
+                                                    job.get("blocks"), job.get("share", 0) / 100.0)
+                    for bn, kk in self.shared.items():
+                        if bn in (job.get("blocks") or {}):
+                            results[0].auto_info["kits"][bn] = kk
+                    self.auto_info[job["name"]] = results[0].auto_info
+                elif st.kit_mode:
                     results, k = nest_kits(job["groups"], st, st.kits, cb, cn, job["fixed"], job["locked"])
                     self.kits_used[job["name"]] = k
                 else:
@@ -209,7 +268,9 @@ class MainWindow(QMainWindow):
         except Exception:  # noqa: BLE001
             self.lang = "ru"
         set_lang(self.lang)
-        self._proj_path = None
+        self.docs: list[Doc] = [Doc()]
+        self.cur_doc = 0
+        self._ptabs_busy = False
         self._build_toolbar()
         split = QSplitter()
         split.setHandleWidth(12)
@@ -248,6 +309,15 @@ class MainWindow(QMainWindow):
         self._apply_texts()
         self._apply_lang()
         self.statusBar().showMessage(self.tx("status_start"))
+        self.docs[0].tabs = list(self.tabs)
+        self.docs[0].cur_mat = self.cur_mat
+        self.docs[0].ui = self._ui_snapshot()
+        self.docs[0].saved_sig = self._sig()
+        self._sync_ptabs()
+        self._ptimer = QTimer(self)
+        self._ptimer.timeout.connect(self._sync_ptabs)
+        self._ptimer.start(2000)
+        QTimer.singleShot(0, self._startup)
 
     # ------------------------------------------------------------ материалы
     @property
@@ -417,6 +487,18 @@ class MainWindow(QMainWindow):
         self.refresh_all()
         self._show_tab()
 
+    def _set_edge(self, rows: list[int], side: int, on: bool):
+        """Кромка по рамке детали в исходном чертеже (сверху/снизу/слева/справа); на картах PDF рисуется полоской."""
+        for r in rows:
+            g = self.entries[r][1]
+            if side < 0:
+                g.edges = (False, False, False, False)
+            else:
+                e = list(g.edges)
+                e[side] = on
+                g.edges = tuple(e)
+        self.statusBar().showMessage(T("Кромка обновлена (видна на картах в PDF-отчёте)."))
+
     def _set_material(self, rows: list[int], name: str):
         """Переносит выбранные позиции в материал name (вкладка откроется, если её ещё нет)."""
         touched = {name}
@@ -459,6 +541,7 @@ class MainWindow(QMainWindow):
         self.act_sheet.setEnabled(has)
         self.act_dxf.setEnabled(bool(self.mresults))
         self.act_svg.setEnabled(bool(self.mresults))
+        self.act_report.setEnabled(bool(self.mresults))
         if has:
             self._show_material(self.cur_mat)
             self.act_sheet.setChecked(True)
@@ -475,8 +558,38 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ вкладки
     def _build_menu_row(self) -> QWidget:
-        """Строка над окном: меню, сразу за ним вкладки материалов и кнопка «+»."""
+        """Верхняя полоса: вкладки проектов, ниже — меню, сразу за ним вкладки материалов и кнопка «+»."""
         from PySide6.QtWidgets import QMenuBar, QTabBar
+        wrap = QWidget()
+        col = QVBoxLayout(wrap)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(0)
+        # --- проекты
+        prow = QWidget()
+        pl = QHBoxLayout(prow)
+        pl.setContentsMargins(10, 4, 10, 0)
+        pl.setSpacing(6)
+        self.ptabs = QTabBar()
+        self.ptabs.setObjectName("ProjTabs")
+        self.ptabs.setExpanding(False)
+        self.ptabs.setDrawBase(False)
+        self.ptabs.setMovable(False)
+        self.ptabs.setUsesScrollButtons(True)
+        self.ptabs.setElideMode(Qt.ElideRight)
+        self.ptabs.setFocusPolicy(Qt.NoFocus)
+        self.ptabs.currentChanged.connect(self._on_ptab_changed)
+        pl.addWidget(self.ptabs)
+        self.btn_newproj = QToolButton()
+        self.btn_newproj.setObjectName("TabAdd")
+        self.btn_newproj.setText("+")
+        self.btn_newproj.setToolTip("Новый проект (Ctrl+N)")
+        self.btn_newproj.setCursor(Qt.PointingHandCursor)
+        self.btn_newproj.setFocusPolicy(Qt.NoFocus)
+        self.btn_newproj.clicked.connect(lambda: self.new_project())
+        pl.addWidget(self.btn_newproj)
+        pl.addStretch(1)
+        col.addWidget(prow)
+        # --- меню + материалы
         row = QWidget()
         lay = QHBoxLayout(row)
         lay.setContentsMargins(0, 0, 10, 0)
@@ -495,7 +608,6 @@ class MainWindow(QMainWindow):
         self.tabbar.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tabbar.customContextMenuRequested.connect(self._tab_menu)
         self.tabbar.currentChanged.connect(self._on_tab_changed)
-        self.tabbar.tabBarClicked.connect(lambda _i: None)
         lay.addWidget(self.tabbar)
         self.btn_addtab = QToolButton()
         self.btn_addtab.setObjectName("TabAdd")
@@ -506,7 +618,8 @@ class MainWindow(QMainWindow):
         self.btn_addtab.clicked.connect(self._add_tab)
         lay.addWidget(self.btn_addtab)
         lay.addStretch(1)
-        return row
+        col.addWidget(row)
+        return wrap
 
     def _fit_menubar(self):
         self._mb.setFixedWidth(self._mb.sizeHint().width() + 14)
@@ -716,14 +829,21 @@ class MainWindow(QMainWindow):
     def _build_menu(self):
         mb = self._mb
         m = mb.addMenu("Файл")
-        for a in (self.act_open, self.act_save, self.act_saveas):
+        for a in (self.act_new, self.act_open, self.act_save, self.act_saveas, self.act_closeproj):
             m.addAction(a)
         m.addSeparator()
         for a in (self.act_add, self.act_folder, self.act_clear):
             m.addAction(a)
+        act_spec = QAction("Импорт спецификации БАЗИС (xls, csv)…", self)
+        act_spec.setToolTip("Таблица «Детали для раскроя»: материал, количество, кромка по сторонам — применяется к загруженным чертежам")
+        act_spec.triggered.connect(self.import_spec)
+        m.addAction(act_spec)
         m.addSeparator()
         m.addAction(self.act_dxf)
         m.addAction(self.act_svg)
+        m.addAction(self.act_report)
+        m.addSeparator()
+        m.addAction(self.act_nuke)
         m.addSeparator()
         ex = QAction("Выход", self)
         ex.triggered.connect(self.close)
@@ -778,6 +898,9 @@ class MainWindow(QMainWindow):
             grp.addAction(a)
             lm.addAction(a)
             self.act_langs[code] = a
+        a = QAction("Папка проектов…", self)
+        a.triggered.connect(lambda: self.set_projects_dir())
+        m.addAction(a)
         m.addAction(self.act_theme)
         m.addAction(self.act_tone)
 
@@ -910,6 +1033,17 @@ class MainWindow(QMainWindow):
         self.act_clear.triggered.connect(self.clear_all)
         add(self.act_clear)
         head("ПРОЕКТ")
+        self.act_new = QAction("Новый проект", self)
+        self.act_new.setShortcut("Ctrl+N")
+        self.act_new.setToolTip("Создать новый проект в отдельной вкладке (файл проекта создаётся сам)")
+        self.act_new.triggered.connect(lambda: self.new_project())
+        add(self.act_new)
+        self.act_closeproj = QAction("Закрыть проект", self)
+        self.act_closeproj.setShortcut("Ctrl+W")
+        self.act_closeproj.triggered.connect(lambda: self._close_doc(self.cur_doc))
+        self.act_nuke = QAction(QIcon(nuke_pixmap(64)), "Ядерная кнопка: стереть весь проект…", self)
+        self.act_nuke.setToolTip("Одним нажатием стирает всё в проекте: файлы, позиции, раскладки (с подтверждением)")
+        self.act_nuke.triggered.connect(self.nuke_project)
         self.act_open = QAction("Открыть проект", self)
         self.act_open.setShortcut("Ctrl+O")
         self.act_open.setToolTip("Открыть сохранённый проект (.catn): файлы, позиции, настройки и раскладка")
@@ -943,6 +1077,11 @@ class MainWindow(QMainWindow):
         self.act_svg.setToolTip("Сохранить текущий вариант раскладки в SVG (1:1, мм)")
         self.act_svg.triggered.connect(lambda: self._export("svg"))
         add(self.act_svg)
+        self.act_report = QAction("Отчёт PDF", self)
+        self.act_report.setEnabled(False)
+        self.act_report.setToolTip("Карты раскроя по материалам, спецификация деталей, кромки — в красивом PDF")
+        self.act_report.triggered.connect(self.export_report)
+        add(self.act_report)
         head("ПРОСМОТР")
         self.act_parts = QAction("Детали", self)
         self.act_parts.setCheckable(True)
@@ -1013,10 +1152,13 @@ class MainWindow(QMainWindow):
 
         self.lbl_parts = QLabel("<b>Позиции деталей</b>")
         lay.addWidget(self.lbl_parts)
-        self.table = QTableWidget(0, 7)
-        self.table.setHorizontalHeaderLabels(["", "№", "Название / файл", "Кол-во", "Размер, мм", "Вращение", "Текст."])
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(["", "№", "Название / файл", "Кол-во", "Размер, мм", "Вращение", "Текст.", "Компл."])
         self.table.horizontalHeaderItem(COL_ROT).setToolTip("Разрешённые повороты детали при раскладке")
         self.table.horizontalHeaderItem(COL_GRAIN).setToolTip("У детали есть направление текстуры")
+        self.table.horizontalHeaderItem(COL_KIT).setToolTip(
+            "Галочка — собрать деталь в блок-комплект (появится окно с названием блока).\n"
+            "Количество блока и автоподбор — в заголовке блока; число деталей в комплекте — в графе «Кол-во».")
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(46)
@@ -1027,7 +1169,7 @@ class MainWindow(QMainWindow):
         hh.setSectionResizeMode(QHeaderView.Fixed)
         hh.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)      # название занимает всё свободное место
         hh.setMinimumSectionSize(24)
-        for col, cw in ((COL_ON, 34), (COL_NUM, 34), (COL_QTY, 78), (COL_SIZE, 104), (COL_ROT, 110), (COL_GRAIN, 52)):
+        for col, cw in ((COL_ON, 34), (COL_NUM, 34), (COL_QTY, 132), (COL_SIZE, 104), (COL_ROT, 110), (COL_GRAIN, 52), (COL_KIT, 56)):
             self.table.setColumnWidth(col, cw)
         hh.setStretchLastSection(False)
         self.table.setWordWrap(False)
@@ -1059,10 +1201,17 @@ class MainWindow(QMainWindow):
         self.sp_kits.setEnabled(False)
         self.chk_kit.toggled.connect(self.sp_kits.setEnabled)
         self.chk_kit.toggled.connect(self._kit_toggled)
-        krow.addWidget(self.chk_kit)
-        krow.addWidget(self.sp_kits)
-        krow.addStretch(1)
-        lay.addLayout(krow)
+        self.chk_kit.setVisible(False)                  # старый общий режим комплектов заменён блоками в таблице
+        self.sp_kits.setVisible(False)
+        self.sp_share = QSpinBox()
+        self.sp_share.setRange(0, 90)
+        self.sp_share.setSingleStep(5)
+        self.sp_share.setSuffix(" %")
+        self.sp_share.setPrefix(T("резерв для отдельных деталей: "))
+        self.sp_share.setToolTip(T("Автоподбор блоков не займёт эту долю листов — её добирают отдельные детали с «Авто». "
+                                   "0 — блоки берут всё, что поместится."))
+        self.sp_share.valueChanged.connect(self._on_share)
+        lay.addWidget(self.sp_share)
         self.total_label = QLabel("")
         lay.addWidget(self.total_label)
         run_row = QHBoxLayout()
@@ -1281,6 +1430,7 @@ class MainWindow(QMainWindow):
     def _import_paths(self, paths: list[str], ask_layers: bool):
         errors = []
         added = 0
+        by_thick = 0
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             for p in paths:
@@ -1300,16 +1450,95 @@ class MainWindow(QMainWindow):
                     layers = dlg.selected()
                 try:
                     self._sync_options()
-                    self.project.add_raw(raw, layers)
+                    sf_new = self.project.add_raw(raw, layers)
                     added += 1
+                    by_thick += self._material_by_thickness(sf_new)
                 except Exception as exc:  # noqa: BLE001
                     errors.append(f"{os.path.basename(p)}: {exc}")
         finally:
             QApplication.restoreOverrideCursor()
         self.refresh_all()
-        self.statusBar().showMessage(self.tx("status_added").format(n=added))
+        self.statusBar().showMessage(self.tx("status_added").format(n=added) + (
+            " " + T("Материал по толщине слоя") + f": {by_thick}." if by_thick else ""))
         if errors:
             QMessageBox.warning(self, "Не все файлы загружены", "\n".join(errors[:15]))
+
+    def import_spec(self):
+        """Спецификация БАЗИС («Детали для раскроя»): количество, материал, кромка по сторонам — по размерам деталей чертежей."""
+        from ..formats.bazis_spec import edges_for, match_rows, read_spec
+        if self._busy:
+            return
+        if not self.entries:
+            QMessageBox.information(self, "Спецификация", T("Сначала добавьте чертежи деталей (DXF) — спецификация применяется к ним."))
+            return
+        path, _ = QFileDialog.getOpenFileName(self, "Спецификация БАЗИС", "", "Спецификации (*.xls *.xlsx *.csv);;Все файлы (*)")
+        if not path:
+            return
+        try:
+            rows = [r for r in read_spec(path) if r.cut]
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Спецификация", f"{exc}")
+            return
+        pairs, lost = match_rows([g for _sf, g in self.entries], rows)
+        made = []
+        for row, g in pairs:
+            g.qty = max(0, row.qty)
+            g.edges = edges_for(g.width, g.height, row)
+            if row.name:
+                g.name = row.name
+            if row.orient:
+                g.grain = True
+            if row.material:
+                m = self._material_for_row(row)
+                if m is not None:
+                    if m.name not in [x.name for x in self.library.all()]:
+                        made.append(m.name)
+                    g.material = m.name
+                    if m.name not in self.tabs:
+                        self.tabs.append(m.name)
+        if made:
+            self._save_library()
+        self.refresh_all()
+        notes = [f"{r.title}: паз {r.groove}" for r, _g in pairs if r.groove]
+        text = f"Строк в спецификации: {len(rows)}. Сопоставлено с чертежами: {len(pairs)}."
+        if made:
+            text += "\n" + T("Создан материал") + ": " + ", ".join(made) + " (" + T("размер листа поправьте в «Материалы»") + ")."
+        if lost:
+            text += "\n" + T("Нет чертежа с такими размерами") + ":\n  " + "\n  ".join(r.title for r in lost[:12])
+        if notes:
+            text += "\n" + T("Пазы по спецификации (в DXF — слои NZ_…)") + ":\n  " + "\n  ".join(notes[:12])
+        text += "\n\n" + T("Кромка: L1 — нижняя/левая, L2 — верхняя/правая сторона по длине; W1 — левая/нижняя, W2 — правая/верхняя по ширине. "
+                          "Если стороны перепутаны — поправьте правым кликом по детали → «Кромка».")
+        QMessageBox.information(self, "Спецификация БАЗИС", text)
+
+    def _material_for_row(self, row):
+        """Материал библиотеки по названию и толщине строки спецификации; нет такого — создаётся новый."""
+        name = row.material.lower()
+        cand = [m for m in self.library.all() if name in m.name.lower()]
+        by_t = [m for m in cand if row.thickness > 0 and abs(m.eff_thickness - row.thickness) < 0.01]
+        if by_t or cand:
+            return (by_t or cand)[0]
+        new = Material(self.library.unique_name(f"{row.material} {row.thickness:g}".strip()), "ЛДСП", 2800, 2070, 10, 5)
+        new.thickness = row.thickness
+        self.library.add(new)
+        return new
+
+    def _material_by_thickness(self, sf) -> int:
+        """Деталям со слоем вида FK_16 назначает материал с такой же толщиной (если в библиотеке он есть); -> сколько назначено."""
+        n = 0
+        for g in sf.result.groups:
+            t = g.thickness
+            if t <= 0:
+                continue
+            cand = [m for m in self.library.all() if abs(m.eff_thickness - t) < 0.01]
+            if not cand:
+                continue
+            m = next((c for c in cand if c.name == self.cur_mat), cand[0])
+            g.material = m.name
+            if m.name not in self.tabs:
+                self.tabs.append(m.name)
+            n += 1
+        return n
 
     def add_files(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "Добавить чертежи", "", "Чертежи (*.dxf *.svg);;Все файлы (*)")
@@ -1404,23 +1633,21 @@ class MainWindow(QMainWindow):
         self.project.files.clear()
         self._clear_results()
         self.refresh_all()
-        self.setWindowTitle(f"{APP_NAME} {__version__}")
 
     # ------------------------------------------------------------ проект (.catn)
-    def save_project(self, as_new: bool = False):
+    def save_project(self, as_new: bool = False) -> bool:
         from ..projectio import EXT, save_project
-        if not self.project.files:
-            QMessageBox.information(self, "Сохранение проекта", "В проекте пока нет файлов.")
-            return
-        path = self._proj_path
+        doc = self.docs[self.cur_doc]
+        path = doc.path
         if as_new or not path:
-            path, _ = QFileDialog.getSaveFileName(self, "Сохранить проект", self._proj_path or ("проект" + EXT),
-                                                  f"Проект CatNesting (*{EXT})")
+            start = os.path.join(self._projects_dir(), self._safe_name(doc.name) + EXT)
+            path, _ = QFileDialog.getSaveFileName(self, "Сохранить проект", path or start, f"Проект CatNesting (*{EXT})")
         if not path:
-            return
+            return False
         if not path.lower().endswith(EXT):
             path += EXT
         try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
             self._sync_options()
             if self.view_mat:
                 self.mvariant[self.view_mat] = max(0, self.cb_variant.currentIndex())
@@ -1434,18 +1661,28 @@ class MainWindow(QMainWindow):
                           "tab": self.cur_mat}, __version__, mats)
         except Exception:  # noqa: BLE001
             QMessageBox.critical(self, "Ошибка сохранения проекта", traceback.format_exc())
-            return
-        self._proj_path = path
-        self.setWindowTitle(f"{APP_NAME} {__version__} — {os.path.basename(path)}")
+            return False
+        doc.path = path
+        doc.name = os.path.splitext(os.path.basename(path))[0]
+        doc.saved_sig = self._sig()
+        self._update_title()
+        self._sync_ptabs()
         self.statusBar().showMessage(f"Проект сохранён: {path}")
+        return True
 
-    def open_project(self):
+    def open_project(self, path=None):
         from ..projectio import EXT, ProjectError, load_project
         if self._busy:
             return
-        path, _ = QFileDialog.getOpenFileName(self, "Открыть проект", "", f"Проект CatNesting (*{EXT});;Все файлы (*)")
+        if not path or not isinstance(path, str):
+            path, _ = QFileDialog.getOpenFileName(self, "Открыть проект", self._projects_dir(),
+                                                  f"Проект CatNesting (*{EXT});;Все файлы (*)")
         if not path:
             return
+        for i, d in enumerate(self.docs):
+            if d.path and os.path.normcase(os.path.abspath(d.path)) == os.path.normcase(os.path.abspath(path)):
+                self._switch_doc(i)                                     # этот проект уже открыт
+                return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
             data = load_project(path)
@@ -1458,6 +1695,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Ошибка открытия проекта", traceback.format_exc())
             return
         QApplication.restoreOverrideCursor()
+        doc = self._new_doc(os.path.splitext(os.path.basename(path))[0], path, reuse=True)
         self.project = data["project"]
         s, o = data["settings"], data["project"].options
         self.library.merge(data["materials"])           # материалы проекта, которых нет в библиотеке, добавляются
@@ -1500,8 +1738,9 @@ class MainWindow(QMainWindow):
         mres = {n: r for n, r in data["mresults"].items() if r}
         if mres:
             self._set_loaded_results(mres, data["mvariants"])
-        self._proj_path = path
-        self.setWindowTitle(f"{APP_NAME} {__version__} — {os.path.basename(path)}")
+        doc.saved_sig = self._sig()
+        self._update_title()
+        self._sync_ptabs()
         msg = f"Проект открыт: {os.path.basename(path)}"
         self.statusBar().showMessage(msg)
         if data["warnings"]:
@@ -1516,6 +1755,385 @@ class MainWindow(QMainWindow):
             self._fill_mat_combos()
             self._fill_table()
         self._show_tab()
+
+    # ------------------------------------------------------------ проекты (вкладки проектов)
+    def _projects_dir(self) -> str:
+        try:
+            d = str(QSettings("CatNesting", "CatNesting").value("projects_dir", "") or "")
+        except Exception:  # noqa: BLE001
+            d = ""
+        if not d:
+            base = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) or os.path.expanduser("~")
+            d = os.path.join(base, "CatNesting проекты")
+        return d
+
+    def set_projects_dir(self, d: str | None = None):
+        if d is None:
+            d = QFileDialog.getExistingDirectory(self, "Папка проектов", self._projects_dir())
+        if d:
+            try:
+                QSettings("CatNesting", "CatNesting").setValue("projects_dir", d)
+            except Exception:  # noqa: BLE001
+                pass
+            self.statusBar().showMessage(f"Папка проектов: {d}")
+
+    @staticmethod
+    def _safe_name(name: str) -> str:
+        import re
+        return re.sub(r'[\\/:*?"<>|]', "_", name).strip(" .") or "Проект"
+
+    def _unique_path(self, folder: str, name: str) -> str:
+        from ..projectio import EXT
+        base = self._safe_name(name)
+        path = os.path.join(folder, base + EXT)
+        n = 2
+        while os.path.exists(path):
+            path = os.path.join(folder, f"{base} ({n}){EXT}")
+            n += 1
+        return path
+
+    def _suggest_name(self) -> str:
+        from ..projectio import EXT
+        folder = self._projects_dir()
+        used = {d.name.lower() for d in self.docs}
+        n = 1
+        while f"проект {n}" in used or os.path.exists(os.path.join(folder, f"Проект {n}{EXT}")):
+            n += 1
+        return f"Проект {n}"
+
+    def _ui_snapshot(self) -> dict:
+        return {"free": self.chk_free.isChecked(), "tex": self.chk_texture.isChecked(), "acc": self.cb_acc.currentIndex(),
+                "var": self.sp_var.value(), "workers": self.sp_workers.value(), "kit": self.chk_kit.isChecked(),
+                "kits": self.sp_kits.value(), "snap": self.sp_snap.value(), "simp": self.sp_simp.value()}
+
+    def _apply_ui(self, ui: dict | None):
+        o = self.project.options
+        if ui:
+            if ui.get("free"):
+                self.chk_texture.setChecked(False)
+                self.chk_free.setChecked(True)
+            else:
+                self.chk_free.setChecked(False)
+                self.chk_texture.setChecked(bool(ui.get("tex", True)))
+            self.cb_acc.setCurrentIndex(int(ui.get("acc", self.cb_acc.currentIndex())))
+            self.sp_var.setValue(int(ui.get("var", self.sp_var.value())))
+            self.sp_workers.setValue(int(ui.get("workers", self.sp_workers.value())))
+            self.chk_kit.setChecked(bool(ui.get("kit", False)))
+            self.sp_kits.setValue(int(ui.get("kits", 0)))
+            self.sp_snap.setValue(float(ui.get("snap", 0.0)))
+            self.sp_simp.setValue(float(ui.get("simp", self.sp_simp.value())))
+        self.flat_tol.setValue(o.flatten_tol)
+        self.join_tol.setValue(o.join_tol)
+        self.drop_frame.setChecked(o.drop_container)
+        self.chk_engrave.setChecked(o.engrave)
+
+    def _sig(self) -> int:
+        """Отпечаток состояния проекта: сравнивается с отпечатком на момент сохранения, чтобы знать о несохранённых правках."""
+        parts: list = [tuple(self.tabs), self.cur_mat, tuple(sorted(self._ui_snapshot().items()))]
+        for sf, g in self.project.entries():
+            parts.append((sf.name, g.sample.signature(), g.qty, g.enabled, g.rotation, g.grain, g.auto, g.edges, g.material, g.block))
+        parts.append(tuple(sorted((n, b["kits"], b["auto"]) for n, b in self.project.blocks.items())))
+        parts.append(self.project.parts_share)
+        for n in sorted(self.mresults):
+            res = self.mresults[n]
+            v = min(self.mvariant.get(n, 0), max(0, len(res) - 1))
+            if not res:
+                continue
+            for sh in res[v].sheets:
+                parts.append((n, v, sh.index, repr(getattr(sh, "guides", None))))
+                for p in sh.placed:
+                    parts.append((p.group_index, round(p.angle, 1), round(float(p.matrix[0, 2]), 1),
+                                  round(float(p.matrix[1, 2]), 1), p.flip, p.frozen, p.lock_rot, p.gid))
+        return hash(repr(parts))
+
+    def _is_dirty(self, i: int | None = None) -> bool:
+        i = self.cur_doc if i is None else i
+        if i == self.cur_doc:
+            return self._sig() != self.docs[i].saved_sig
+        return self.docs[i].dirty
+
+    def _is_pristine(self, doc: Doc) -> bool:
+        return doc.path is None and not self.project.files and not self.mresults
+
+    def _capture_doc(self):
+        d = self.docs[self.cur_doc]
+        self._sync_options()
+        if self.view_mat:
+            self.mvariant[self.view_mat] = max(0, self.cb_variant.currentIndex())
+        d.dirty = self._sig() != d.saved_sig
+        d.project, d.mresults, d.mvariant = self.project, self.mresults, self.mvariant
+        d.tabs, d.cur_mat, d.ui = list(self.tabs), self.cur_mat, self._ui_snapshot()
+
+    def _restore_doc(self, doc: Doc):
+        self.project = doc.project
+        self.mresults, self.mvariant = doc.mresults, doc.mvariant
+        first = self.library.first()
+        self.tabs = [n for n in doc.tabs if self.library.find(n) is not None] or ([first.name] if first else [])
+        self.cur_mat = doc.cur_mat if doc.cur_mat in self.tabs else (self.tabs[0] if self.tabs else "")
+        self.project.default_material = self.cur_mat
+        self._apply_ui(doc.ui)
+        self._fill_mat_combos()
+        self.refresh_all()
+        self._show_tab()
+        for attr in ("_undo", "_redo"):
+            lst = getattr(self.canvas, attr, None)
+            if isinstance(lst, list):
+                lst.clear()
+        self._sync_history()
+        self._update_title()
+
+    def _update_title(self):
+        d = self.docs[self.cur_doc]
+        self.setWindowTitle(f"{APP_NAME} {__version__} — {d.name}")
+
+    def _new_doc(self, name: str, path: str | None, reuse: bool = False) -> Doc:
+        """Новая вкладка проекта. reuse=True: если текущая вкладка пустая и безымянная — используется она."""
+        cur = self.docs[self.cur_doc]
+        if reuse and self._is_pristine(cur):
+            doc = cur
+        else:
+            self._capture_doc()
+            import dataclasses
+            doc = Doc()
+            doc.project.options = dataclasses.replace(self.project.options)     # настройки импорта переходят в новый проект
+            doc.ui = self._ui_snapshot()
+            first = self.library.first()
+            doc.tabs = [first.name] if first else []
+            doc.cur_mat = doc.tabs[0] if doc.tabs else ""
+            self.docs.append(doc)
+            self.cur_doc = len(self.docs) - 1
+            self._restore_doc(doc)
+        doc.name, doc.path = name, path
+        doc.saved_sig = self._sig()
+        self._update_title()
+        self._sync_ptabs()
+        return doc
+
+    def _switch_doc(self, i: int):
+        if i == self.cur_doc or not (0 <= i < len(self.docs)):
+            return
+        if self._busy:
+            self._sync_ptabs()
+            return
+        self._capture_doc()
+        self.cur_doc = i
+        self._restore_doc(self.docs[i])
+        self._sync_ptabs()
+
+    def _on_ptab_changed(self, i: int):
+        if not self._ptabs_busy:
+            self._switch_doc(i)
+
+    def _sync_ptabs(self):
+        if not hasattr(self, "ptabs"):
+            return
+        self._ptabs_busy = True
+        tb = self.ptabs
+        while tb.count() > len(self.docs):
+            tb.removeTab(tb.count() - 1)
+        while tb.count() < len(self.docs):
+            tb.addTab("")
+            i = tb.count() - 1
+            btn = QToolButton()
+            btn.setObjectName("TabClose")
+            btn.setText("✕")
+            btn.setToolTip(T("Закрыть проект"))
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setFocusPolicy(Qt.NoFocus)
+            btn.clicked.connect(lambda _c=False, b=btn: self._close_doc(self._ptab_of_button(b)))
+            tb.setTabButton(i, tb.ButtonPosition.RightSide, btn)
+        for i, d in enumerate(self.docs):
+            dirty = self._is_dirty(i)
+            text = ("● " if dirty else "") + d.name
+            if tb.tabText(i) != text:
+                tb.setTabText(i, text)
+            tip = d.path or T("Проект ещё не сохранён")
+            if tb.tabToolTip(i) != tip:
+                tb.setTabToolTip(i, tip)
+        if tb.currentIndex() != self.cur_doc:
+            tb.setCurrentIndex(self.cur_doc)
+        tb.setEnabled(not self._busy)
+        self.btn_newproj.setEnabled(not self._busy)
+        self._ptabs_busy = False
+
+    def _ptab_of_button(self, btn) -> int:
+        for i in range(self.ptabs.count()):
+            if self.ptabs.tabButton(i, self.ptabs.ButtonPosition.RightSide) is btn:
+                return i
+        return -1
+
+    def new_project(self, name: str | None = None):
+        if self._busy:
+            return
+        if not name:
+            name, ok = QInputDialog.getText(self, T("Новый проект"), T("Название проекта:"), text=self._suggest_name())
+            if not ok or not name.strip():
+                return
+        self._create_project(name.strip(), reuse=True)
+
+    def _create_project(self, name: str, reuse: bool = False):
+        """Создаёт вкладку проекта и сразу файл проекта в папке проектов."""
+        from ..projectio import save_project
+        folder = self._projects_dir()
+        path = self._unique_path(folder, name)
+        doc = self._new_doc(os.path.splitext(os.path.basename(path))[0], path, reuse=reuse)
+        try:
+            os.makedirs(folder, exist_ok=True)
+            save_project(path, self.project, self._settings(), None, 0, {"tabs": list(self.tabs), "tab": self.cur_mat},
+                         __version__, [m for m in self.library.all() if m.name in self.tabs])
+        except Exception:  # noqa: BLE001
+            doc.path = None
+            QMessageBox.warning(self, T("Новый проект"), T("Не удалось создать файл проекта в папке") + f" {folder}\n"
+                                + T("Проект создан без файла: сохраните его через «Сохранить как…»."))
+        doc.saved_sig = self._sig()
+        self._sync_ptabs()
+        self.statusBar().showMessage(f"{T('Проект создан')}: {doc.path or doc.name}")
+
+    def _close_doc(self, i: int) -> bool:
+        if self._busy or not (0 <= i < len(self.docs)):
+            return False
+        if i != self.cur_doc:
+            self._switch_doc(i)
+        doc = self.docs[self.cur_doc]
+        if self._is_dirty():
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Question)
+            box.setWindowTitle(T("Закрыть проект"))
+            box.setText(f"«{doc.name}»: " + T("есть несохранённые изменения. Сохранить проект?"))
+            b_save = box.addButton(T("Сохранить"), QMessageBox.AcceptRole)
+            b_drop = box.addButton(T("Не сохранять"), QMessageBox.DestructiveRole)
+            box.addButton(T("Отмена"), QMessageBox.RejectRole)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is b_save:
+                if not self.save_project(False):
+                    return False
+            elif clicked is not b_drop:
+                return False
+        self.docs.pop(self.cur_doc)
+        if not self.docs:
+            nd = Doc()
+            nd.ui = self._ui_snapshot()
+            first = self.library.first()
+            nd.tabs = [first.name] if first else []
+            nd.cur_mat = nd.tabs[0] if nd.tabs else ""
+            self.docs.append(nd)
+            self.cur_doc = 0
+            self._restore_doc(nd)
+            nd.saved_sig = self._sig()
+        else:
+            self.cur_doc = min(self.cur_doc, len(self.docs) - 1)
+            self._restore_doc(self.docs[self.cur_doc])
+        self._sync_ptabs()
+        return True
+
+    def _startup(self):
+        """При запуске: предложить создать проект (имя -> файл проекта), открыть существующий или работать без него."""
+        dlg = StartDialog(self._projects_dir(), self._suggest_name(), self)
+        dlg.exec()
+        if dlg.action == "new":
+            if dlg.folder != self._projects_dir():
+                self.set_projects_dir(dlg.folder)
+            self._create_project(dlg.name, reuse=True)
+        elif dlg.action == "open":
+            self.open_project()
+
+    def closeEvent(self, ev):
+        if self._busy and self.worker:
+            self.worker.cancel()
+        self._capture_doc()
+        for i in range(len(self.docs)):
+            if self.docs[i].dirty or (i == self.cur_doc and self._is_dirty()):
+                if i != self.cur_doc:
+                    self._switch_doc(i)
+                box = QMessageBox(self)
+                box.setIcon(QMessageBox.Question)
+                box.setWindowTitle(T("Выход"))
+                box.setText(f"«{self.docs[i].name}»: " + T("есть несохранённые изменения. Сохранить проект?"))
+                b_save = box.addButton(T("Сохранить"), QMessageBox.AcceptRole)
+                b_drop = box.addButton(T("Не сохранять"), QMessageBox.DestructiveRole)
+                box.addButton(T("Отмена"), QMessageBox.RejectRole)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is b_save:
+                    if not self.save_project(False):
+                        ev.ignore()
+                        return
+                elif clicked is not b_drop:
+                    ev.ignore()
+                    return
+                self.docs[i].dirty = False
+        ev.accept()
+
+    def nuke_project(self):
+        """Ядерная кнопка: одним нажатием стирает всё содержимое проекта (после подтверждения)."""
+        if self._busy:
+            return
+        box = QMessageBox(self)
+        box.setWindowTitle(T("Ядерная кнопка"))
+        box.setIconPixmap(nuke_pixmap(110))
+        box.setText("<b>" + T("Стереть весь проект?") + "</b>")
+        box.setInformativeText(T("Файлы, позиции, раскладки и вкладки материалов будут удалены. "
+                                 "Файл проекта на диске не изменится, пока вы не сохраните."))
+        yes = box.addButton(T("Да, бабахнуть!"), QMessageBox.DestructiveRole)
+        no = box.addButton(T("Нет, я передумал"), QMessageBox.RejectRole)
+        box.setDefaultButton(no)
+        box.exec()
+        if box.clickedButton() is not yes:
+            return
+        import dataclasses
+        old = self.project.options
+        self.project = Project()
+        self.project.options = dataclasses.replace(old)
+        first = self.library.first()
+        self.tabs = [first.name] if first else []
+        self.cur_mat = self.tabs[0] if self.tabs else ""
+        self.project.default_material = self.cur_mat
+        self._clear_results()
+        self._fill_mat_combos()
+        self.refresh_all()
+        self._show_tab()
+        self._sync_ptabs()
+        self.statusBar().showMessage(T("Бабах! Проект стёрт."))
+
+    def export_report(self):
+        """PDF-отчёт: сводка, карты раскроя каждого листа по материалам, спецификация деталей, кромки полоской."""
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        from ..export.report import ReportMaterial, build_pdf
+        mats = []
+        for name in self.tabs:
+            lst = self.mresults.get(name)
+            if not lst:
+                continue
+            v = self.mvariant.get(name, 0)
+            if name == self.cur_mat:
+                v = max(0, self.cb_variant.currentIndex())
+            mats.append(ReportMaterial(name, lst[min(v, len(lst) - 1)], self._groups_of(name),
+                                       {n: dict(b) for n, b in self.project.blocks.items()}))
+        if not mats:
+            QMessageBox.information(self, "Отчёт", self.tx("no_result"))
+            return
+        doc = self.docs[self.cur_doc]
+        folder = os.path.dirname(doc.path) if doc.path else self._projects_dir()
+        default = os.path.join(folder, f"{self._safe_name(doc.name)}_карты_раскроя.pdf")
+        path, _ = QFileDialog.getSaveFileName(self, "Сохранить отчёт", default, "PDF (*.pdf)")
+        if not path:
+            return
+        if not path.lower().endswith(".pdf"):
+            path += ".pdf"
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            assign_numbers([g for _, g in self.entries])
+            build_pdf(path, doc.name, mats, __version__)
+        except Exception:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Ошибка отчёта", traceback.format_exc())
+            return
+        QApplication.restoreOverrideCursor()
+        self.statusBar().showMessage(f"Отчёт сохранён: {path}")
+        QDesktopServices.openUrl(QUrl.fromLocalFile(path))
 
     def _sync_options(self):
         self.project.options = ImportOptions(flatten_tol=self.flat_tol.value(), join_tol=self.join_tol.value(),
@@ -1551,20 +2169,165 @@ class MainWindow(QMainWindow):
         self.act_parts.setChecked(True)
         self.canvas.show_groups(self._tab_groups())
 
+    def _prune_blocks(self):
+        """Убирает пустые блоки и пометки у деталей, чей блок не существует."""
+        bl = self.project.blocks
+        for _sf, g in self.entries:
+            if g.block and g.block not in bl:
+                g.block = ""
+        used = {g.block for _sf, g in self.entries if g.block}
+        for n in [n for n in bl if n not in used]:
+            del bl[n]
+
+    def _on_share(self, v: int):
+        self.project.parts_share = v
+
     def _fill_table(self):
+        self._prune_blocks()
+        if self.sp_share.value() != self.project.parts_share:
+            self.sp_share.blockSignals(True)
+            self.sp_share.setValue(self.project.parts_share)
+            self.sp_share.blockSignals(False)
         assign_numbers([g for _, g in self.entries])
         idxs = self._tab_idx()
+        bl = self.project.blocks
+        singles = [k for k in idxs if not self.entries[k][1].block]
+        groups = [(n, [k for k in idxs if self.entries[k][1].block == n]) for n in bl]
+        groups = [(n, ks) for n, ks in groups if ks]
         self.table.blockSignals(True)
         self.table.clearSelection()
+        self.table.clearSpans()
         self.table.setRowCount(0)
-        self._row_entry = list(idxs)
-        self._entry_row = {k: r for r, k in enumerate(idxs)}
-        self.table.setRowCount(len(idxs))
-        for r, k in enumerate(idxs):
-            self._fill_row(r, k)
+        layout: list = []                               # (kind, значение): "head" заголовок раздела/блока, "row" позиция
+        if groups and singles:
+            layout.append(("title", T("Отдельные детали")))
+        layout += [("row", k) for k in singles]
+        for n, ks in groups:
+            layout.append(("block", n))
+            layout += [("row", k) for k in ks]
+        self._row_entry = [v if kind == "row" else None for kind, v in layout]
+        self._entry_row = {v: r for r, (kind, v) in enumerate(layout) if kind == "row"}
+        self._row_block = {r: v for r, (kind, v) in enumerate(layout) if kind == "block"}
+        self.table.setRowCount(len(layout))
+        for r, (kind, v) in enumerate(layout):
+            if kind == "row":
+                self._fill_row(r, v)
+            else:
+                self._fill_head(r, kind, v, [k for k in idxs if self.entries[k][1].block == v] if kind == "block" else [])
         self.table.blockSignals(False)
         retranslate(self.table)
         self._update_totals()
+
+    def _fill_head(self, r: int, kind: str, value: str, members: list):
+        self.table.setSpan(r, 0, 1, 8)
+        self.table.setRowHeight(r, 40 if kind == "block" else 26)
+        ph = QTableWidgetItem("")
+        ph.setFlags(Qt.NoItemFlags)
+        self.table.setItem(r, 0, ph)
+        w = QWidget()
+        w.setObjectName("BlockHead")
+        hl = QHBoxLayout(w)
+        hl.setContentsMargins(8, 2, 8, 2)
+        hl.setSpacing(8)
+        if kind == "title":
+            lab = QLabel(f"<b>{value}</b>")
+            lab._noi18n = True
+            hl.addWidget(lab)
+            hl.addStretch(1)
+            self.table.setCellWidget(r, 0, w)
+            return
+        b = self.project.blocks[value]
+        others = sorted({self._mat_of(g) for _sf, g in self.entries if g.block == value} - {self.cur_mat})
+        more = f" · {T('также')}: {', '.join(others)}" if others else ""
+        lab = QLabel(f"▣ <b>{value}</b> <span style='color:gray'>({len(members)} {T('поз.')}{more})</span>")
+        lab._noi18n = True
+        lab.setToolTip(T("Блок-комплект. Правый клик — переименовать или разобрать."))
+        hl.addWidget(lab, 1)
+        sp = QSpinBox()
+        sp.setRange(1, 9999)
+        sp.setPrefix(T("комплектов: "))
+        sp.setValue(b["kits"])
+        sp.setEnabled(not b["auto"])
+        sp.valueChanged.connect(lambda v, n=value: self._on_block_kits(n, v))
+        hl.addWidget(sp)
+        ak = QCheckBox(T("Авто"))
+        ak.setToolTip(T("Автоподбор числа комплектов блока: сколько целых комплектов поместится на листы (лимит листов — справа). "
+                        "Блоки подбираются первыми, отдельные детали с «Авто» добирают остаток."))
+        ak.setChecked(b["auto"])
+        ak.toggled.connect(lambda v, n=value, s_=sp: self._on_block_auto(n, s_, v))
+        hl.addWidget(ak)
+        self.table.setCellWidget(r, 0, w)
+
+    def _on_block_kits(self, name: str, v: int):
+        if name in self.project.blocks:
+            self.project.blocks[name]["kits"] = v
+            self._update_totals()
+
+    def _on_block_auto(self, name: str, spin, on: bool):
+        if name in self.project.blocks:
+            self.project.blocks[name]["auto"] = on
+            spin.setEnabled(not on)
+            self._update_totals()
+
+    def _block_tab(self, name: str):
+        for _sf, g in self.entries:
+            if g.block == name:
+                return self._mat_of(g)
+        return None
+
+    def _next_block_name(self) -> str:
+        i = 1
+        while f"Комплект {i}" in self.project.blocks:
+            i += 1
+        return f"Комплект {i}"
+
+    def _assign_block(self, rows: list[int]) -> bool:
+        """Спрашивает название блока (можно выбрать существующий этой вкладки) и собирает позиции в него."""
+        mine = [n for n in self.project.blocks if self._block_tab(n) == self.cur_mat]
+        items = [self._next_block_name()] + mine + [n for n in self.project.blocks if n not in mine]
+        name, ok = QInputDialog.getItem(self, T("Блок-комплект"),
+                                        T("Название блока (выберите существующий или введите новое):"), items, 0, True)
+        name = (name or "").strip()
+        if not ok or not name:
+            return False
+        if name not in self.project.blocks:
+            self.project.blocks[name] = {"kits": 1, "auto": False}
+        for r in rows:
+            g = self.entries[r][1]
+            g.block = name
+            g.auto = False
+        return True
+
+    def _on_kit_check(self, k: int, on: bool):
+        """Галочка «Компл.» у позиции k (выполняется после выхода из сигнала — таблица перестраивается)."""
+        rows = self._selected_rows()
+        rows = rows if k in rows else [k]
+        if on:
+            self._assign_block(rows)
+        else:
+            for r in rows:
+                self.entries[r][1].block = ""
+        self._fill_table()
+
+    def _rename_block(self, name: str):
+        new, ok = QInputDialog.getText(self, T("Переименовать блок"), T("Новое название:"), text=name)
+        new = (new or "").strip()
+        if not ok or not new or new == name:
+            return
+        if new in self.project.blocks:
+            QMessageBox.warning(self, T("Блок-комплект"), T("Блок с таким названием уже есть."))
+            return
+        self.project.blocks = {(new if n == name else n): b for n, b in self.project.blocks.items()}
+        for _sf, g in self.entries:
+            if g.block == name:
+                g.block = new
+        self._fill_table()
+
+    def _dissolve_block(self, name: str):
+        for _sf, g in self.entries:
+            if g.block == name:
+                g.block = ""
+        self._fill_table()
 
     def _fill_row(self, r: int, k: int):
         sf, g = self.entries[k]
@@ -1580,12 +2343,30 @@ class MainWindow(QMainWindow):
         name.setToolTip(f"{g.name} — {sf.name}")
         name.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
         self.table.setItem(r, COL_NAME, name)
+        qw = QWidget()
+        ql = QHBoxLayout(qw)
+        ql.setContentsMargins(2, 0, 2, 0)
+        ql.setSpacing(6)
         spin = QSpinBox()
         spin.setRange(0, 999)                       # больше трёх знаков в позиции не бывает
-        spin.setFixedWidth(66)
+        spin.setFixedWidth(60)
         spin.setValue(min(999, g.qty))
+        spin.setEnabled(not g.auto)
         spin.valueChanged.connect(lambda v, grp=g: self._on_qty(grp, v))
-        self.table.setCellWidget(r, COL_QTY, spin)
+        ql.addWidget(spin)
+        in_block = bool(g.block) and g.block in self.project.blocks
+        if in_block:
+            spin.setToolTip(T("Деталей этой позиции в ОДНОМ комплекте блока"))
+            name.setText("    " + name.text())
+            ql.addStretch(1)
+        ak = QCheckBox("Авто")
+        ak.setToolTip("Автоподбор количества: программа сама подберёт, сколько таких деталей поместится на листы "
+                      "(лимит листов — в панели справа; если 0 — один лист), учитывая размер листа, отступы и текстуру")
+        ak.setChecked(g.auto)
+        ak.toggled.connect(lambda v, grp=g, sp=spin: self._on_auto(grp, sp, v))
+        if not in_block:
+            ql.addWidget(ak)
+        self.table.setCellWidget(r, COL_QTY, qw)
         it = QTableWidgetItem(f"{g.width:.0f} × {g.height:.0f}")
         it.setToolTip(f"{g.width:.1f} × {g.height:.1f} мм, площадь {g.area / 100:,.1f} см²".replace(",", " "))
         it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
@@ -1608,11 +2389,35 @@ class MainWindow(QMainWindow):
         hl.setAlignment(Qt.AlignCenter)
         hl.addWidget(ck)
         self.table.setCellWidget(r, COL_GRAIN, holder)
+        kc = QCheckBox()
+        kc.setChecked(in_block)
+        kc.setToolTip(T("В блок-комплект: галочка откроет окно с названием блока"))
+        kc.toggled.connect(lambda v, kk=k: QTimer.singleShot(0, lambda: self._on_kit_check(kk, v)))
+        kh = QWidget()
+        kl = QHBoxLayout(kh)
+        kl.setContentsMargins(0, 0, 0, 0)
+        kl.setAlignment(Qt.AlignCenter)
+        kl.addWidget(kc)
+        self.table.setCellWidget(r, COL_KIT, kh)
 
     def _table_menu(self, pos):
         rows = self._selected_rows()
         menu = QMenu(self)
+        hr = self.table.rowAt(pos.y())
+        if hr in getattr(self, "_row_block", {}):
+            bn = self._row_block[hr]
+            menu.addAction(T("Переименовать блок…")).triggered.connect(lambda: QTimer.singleShot(0, lambda: self._rename_block(bn)))
+            menu.addAction(T("Разобрать блок (детали станут отдельными)")).triggered.connect(
+                lambda: QTimer.singleShot(0, lambda: self._dissolve_block(bn)))
+            menu.exec(self.table.viewport().mapToGlobal(pos))
+            return
         if rows:
+            menu.addAction(T("Собрать в блок-комплект…")).triggered.connect(
+                lambda: QTimer.singleShot(0, lambda: self._on_kit_check(rows[0], True)))
+            if any(self.entries[r][1].block for r in rows):
+                menu.addAction(T("Убрать из блока")).triggered.connect(
+                    lambda: QTimer.singleShot(0, lambda: self._on_kit_check(rows[0], False)))
+            menu.addSeparator()
             sub = menu.addMenu(T("Перенести в материал"))
             for grp, ms in self.library.groups.items():
                 gm = sub.addMenu(grp) if len(self.library.groups) > 1 else sub
@@ -1620,6 +2425,15 @@ class MainWindow(QMainWindow):
                     if m.name == self.cur_mat:
                         continue
                     gm.addAction(m.name).triggered.connect(lambda _c=False, n=m.name: self._set_material(rows, n))
+            ed = menu.addMenu(T("Кромка"))
+            cur = self.entries[rows[0]][1].edges
+            for k, nm in enumerate((T("сверху"), T("снизу"), T("слева"), T("справа"))):
+                a = ed.addAction(nm)
+                a.setCheckable(True)
+                a.setChecked(cur[k])
+                a.triggered.connect(lambda on, kk=k: self._set_edge(rows, kk, on))
+            ed.addSeparator()
+            ed.addAction(T("Снять кромку")).triggered.connect(lambda: self._set_edge(rows, -1, False))
             menu.addSeparator()
             menu.addAction(T("Удалить позицию"), self.remove_group)
         if not menu.isEmpty():
@@ -1636,9 +2450,20 @@ class MainWindow(QMainWindow):
 
     def _update_totals(self):
         gl = self._tab_groups()
-        pcs = sum(g.qty for g in gl if g.enabled)
-        area = sum(g.qty * g.area for g in gl if g.enabled)
-        self.total_label.setText(f"К раскладке: {pcs} шт., общая площадь {area / 1e6:.3f} м²")
+        bl = self.project.blocks
+
+        def eff(g):
+            return g.qty * (bl[g.block]["kits"] if g.block in bl else 1)
+
+        def is_auto(g):
+            return (g.auto and g.block not in bl) or (g.block in bl and bl[g.block]["auto"])
+
+        pcs = sum(eff(g) for g in gl if g.enabled and not is_auto(g))
+        area = sum(eff(g) * g.area for g in gl if g.enabled and not is_auto(g))
+        auto = len({g.block for g in gl if g.enabled and g.block in bl and bl[g.block]["auto"]}) + \
+            sum(1 for g in gl if g.enabled and g.auto and g.block not in bl)
+        extra = f" + {T('авто')}: {auto} {T('поз.')}" if auto else ""
+        self.total_label.setText(f"К раскладке: {pcs} шт., общая площадь {area / 1e6:.3f} м²{extra}")
 
     def _set_all(self, on: bool):
         for g in self._tab_groups():
@@ -1655,6 +2480,11 @@ class MainWindow(QMainWindow):
 
     def _on_qty(self, grp, value: int):
         grp.qty = value
+        self._update_totals()
+
+    def _on_auto(self, grp, spin, on: bool):
+        grp.auto = on
+        spin.setEnabled(not on)
         self._update_totals()
 
     def _on_table_selection(self):
@@ -1698,8 +2528,7 @@ class MainWindow(QMainWindow):
             margin=self.sp_margin.value(), gap=self.sp_gap.value(), tool_diameter=self.sp_tool.value(),
             keep_texture=self.chk_texture.isChecked(), free_rotation=self.chk_free.isChecked(), resolution=ACCURACY[self.cb_acc.currentIndex()][1],
             variants=self.sp_var.value(), workers=self.sp_workers.value(),
-            texture_vertical=self.cb_tex.currentIndex() == 1, kit_mode=self.chk_kit.isChecked(),
-            kits=self.sp_kits.value())
+            texture_vertical=self.cb_tex.currentIndex() == 1, kit_mode=False, kits=0)
 
     def _set_busy(self, busy: bool):
         self._busy = busy
@@ -1712,6 +2541,7 @@ class MainWindow(QMainWindow):
         self.btn_stop.setEnabled(busy)
         self.progress.setVisible(busy)
         if hasattr(self, "tabbar"):
+            self._sync_ptabs()
             self.tabbar.setEnabled(not busy)
             self.btn_addtab.setEnabled(not busy)
 
@@ -1800,7 +2630,10 @@ class MainWindow(QMainWindow):
             if st.usable_w <= 0 or st.usable_h <= 0:
                 QMessageBox.warning(self, "Раскладка", f"{name}: " + T("отступ от края больше размера листа."))
                 return
-            jobs.append(dict(name=name, groups=gl, settings=st, fixed=fixed or None, locked=locked or None))
+            bl = {n: dict(b) for n, b in self.project.blocks.items()
+                  if any(g.block == n and g.enabled for g in gl)}
+            jobs.append(dict(name=name, groups=gl, settings=st, fixed=fixed or None, locked=locked or None,
+                             blocks=bl, share=self.project.parts_share))
         if not jobs:
             QMessageBox.information(self, "Раскладка", self.tx("no_parts"))
             return
@@ -1840,7 +2673,23 @@ class MainWindow(QMainWindow):
             self._fill_table()
         self._show_tab()
         ks = getattr(self.worker, "kits_used", {}) if self.worker else {}
+        ai = getattr(self.worker, "auto_info", {}) if self.worker else {}
+        if ai:
+            for i in ai.values():                       # подобранное число комплектов — в заголовки блоков
+                for bn, kk in i.get("kits", {}).items():
+                    if bn in self.project.blocks:
+                        self.project.blocks[bn]["kits"] = max(1, kk)
+            self._fill_table()                          # в таблице — подобранные количества
         extra = ""
+        if ai:
+            parts = []
+            for n, i in ai.items():
+                it = [f"{k}: {v} " + T("компл.") for k, v in i.get("kits", {}).items()]
+                it += [f"{k} — {v}" for k, v in i["counts"].items()]
+                if it:
+                    parts.append(f"{n}: " + ", ".join(it))
+            if parts:
+                extra += " " + T("Автоподбор") + ": " + "; ".join(parts)[:200] + "."
         if ks:
             extra = " " + T("Комплектов") + ": " + ", ".join(f"{n}: {k}" if len(ks) > 1 else str(k) for n, k in ks.items()) + "."
         self.statusBar().showMessage(self.tx("status_done") + extra)
@@ -1860,6 +2709,7 @@ class MainWindow(QMainWindow):
         self.act_parts.setChecked(True)
         self.act_dxf.setEnabled(False)
         self.act_svg.setEnabled(False)
+        self.act_report.setEnabled(False)
         self._sync_tabbar()
 
     @staticmethod
@@ -1957,6 +2807,13 @@ class MainWindow(QMainWindow):
         if mat is not None:
             rows.insert(0, f"<b>Материал:</b> {mat.name} &nbsp; <b>Лист:</b> {res.settings.width:.0f} × {res.settings.height:.0f} мм, "
                            f"отступ {res.settings.margin:g}, зазор {res.settings.gap:g}")
+        ai = getattr(res, "auto_info", None)
+        if ai:
+            lst = [f"{k} — {v} " + T("компл.") for k, v in ai.get("kits", {}).items()]
+            lst += [f"{k} — {v} шт." for k, v in ai["counts"].items()]
+            rows.insert(0, "<b>Автоподбор:</b> " + (", ".join(lst) or "—")
+                        + f" &nbsp; <span style='color:gray'>(лимит листов: {ai['limit']}"
+                        + ("" if ai["limit_given"] else ", не задан — взят 1") + ")</span>")
         ki = getattr(res, "kit_info", None)
         if ki:
             rows.insert(0, f"<b>Комплектов:</b> {ki['kits']} &nbsp; <b>Листов:</b> {ki['sheets']} из {ki['limit']}"

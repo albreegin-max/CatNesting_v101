@@ -188,7 +188,7 @@ class TestSvg(unittest.TestCase):
         sdir = os.path.join(os.path.dirname(HERE), "samples")
         if not os.path.isdir(sdir):
             self.skipTest("нет samples")
-        for name in os.listdir(sdir):
+        for name in (n for n in os.listdir(sdir) if n.lower().endswith((".dxf", ".svg"))):
             r = import_file(os.path.join(sdir, name))
             self.assertGreater(len(r.parts), 0, name)
 

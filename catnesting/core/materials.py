@@ -22,12 +22,22 @@ class Material:
     color: str = "#f2f2ee"
     texture: str = "plain"       # plain / wood / plywood / mdf / hdf / image
     image_b64: str = ""          # своя картинка (уменьшенная), если texture == "image"
+    thickness: float = 0.0       # толщина, мм (0 — не задана); по ней материал подбирается из слоя БАЗИС (FK_16 → 16)
 
     def settings(self, base: SheetSettings) -> SheetSettings:
         """Настройки раскладки: общие (алгоритм, текстура, комплекты) из base, лист и отступы — этого материала."""
         return dataclasses.replace(base, width=self.width, height=self.height, margin=self.margin, gap=self.gap,
                                    tool_diameter=self.tool_diameter, count=self.count,
                                    texture_vertical=self.texture_vertical)
+
+    @property
+    def eff_thickness(self) -> float:
+        """Заданная толщина, а если не задана — число в конце названия («ЛДСП Белый 16» → 16)."""
+        if self.thickness > 0:
+            return self.thickness
+        import re
+        mm = re.search(r"(\d+(?:[.,]\d+)?)\s*(?:мм)?$", self.name.strip())
+        return float(mm.group(1).replace(",", ".")) if mm else 0.0
 
     @property
     def title(self) -> str:
@@ -105,4 +115,6 @@ def default_library() -> Library:
         L.add(Material(name, "Фанера", w, h, 10, 6, 0, 0, False, color, "plywood"))
     for name, color in (("ХДФ белый 3", "#ece9e2"), ("ХДФ 3", "#6b4a30")):
         L.add(Material(name, "ХДФ", 2800, 2070, 5, 4, 0, 0, False, color, "plain" if "белый" in name else "hdf"))
+    for m in L.all():
+        m.thickness = m.eff_thickness
     return L

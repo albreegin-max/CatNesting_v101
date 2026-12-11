@@ -63,6 +63,7 @@ class MaterialsDialog(QDialog):
         self.cb_group.setEditable(True)
         self.sp_w, self.sp_h = _dspin(10, 20000, 2800), _dspin(10, 20000, 2070)
         self.sp_margin, self.sp_gap, self.sp_tool = _dspin(0, 500, 10), _dspin(0, 200, 5), _dspin(0, 100, 0)
+        self.sp_thick = _dspin(0, 100, 0)
         self.sp_count = QSpinBox()
         self.sp_count.setRange(0, 1000)
         self.sp_count.setSpecialValueText(T("сколько потребуется"))
@@ -79,7 +80,7 @@ class MaterialsDialog(QDialog):
         for label, w in (("Название", self.e_name), ("Группа", self.cb_group), ("Длина листа (X)", self.sp_w),
                          ("Ширина листа (Y)", self.sp_h), ("Отступ от края", self.sp_margin),
                          ("Расстояние между деталями", self.sp_gap), ("Диаметр фрезы", self.sp_tool),
-                         ("Лимит листов", self.sp_count), ("Направление текстуры", self.cb_dir),
+                         ("Толщина, мм (0 — не задана)", self.sp_thick), ("Лимит листов", self.sp_count), ("Направление текстуры", self.cb_dir),
                          ("Вид текстуры", self.cb_tex)):
             form.addRow(T(label), w)
         crow = QHBoxLayout()
@@ -105,7 +106,7 @@ class MaterialsDialog(QDialog):
         right.addLayout(row)
         root.addLayout(right, 3)
 
-        for w in (self.e_name, self.sp_w, self.sp_h, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_count):
+        for w in (self.e_name, self.sp_w, self.sp_h, self.sp_margin, self.sp_gap, self.sp_tool, self.sp_count, self.sp_thick):
             (w.textEdited if isinstance(w, QLineEdit) else w.valueChanged).connect(self._store)
         self.cb_group.editTextChanged.connect(self._store)
         self.cb_dir.currentIndexChanged.connect(self._store)
@@ -146,7 +147,7 @@ class MaterialsDialog(QDialog):
 
     def _set_enabled(self, on: bool):
         for w in (self.e_name, self.cb_group, self.sp_w, self.sp_h, self.sp_margin, self.sp_gap, self.sp_tool,
-                  self.sp_count, self.cb_dir, self.cb_tex, self.btn_color, self.btn_image):
+                  self.sp_count, self.sp_thick, self.cb_dir, self.cb_tex, self.btn_color, self.btn_image):
             w.setEnabled(on)
 
     def _on_select(self, cur, _prev):
@@ -169,6 +170,7 @@ class MaterialsDialog(QDialog):
         self.sp_gap.setValue(m.gap)
         self.sp_tool.setValue(m.tool_diameter)
         self.sp_count.setValue(m.count)
+        self.sp_thick.setValue(m.thickness)
         self.cb_dir.setCurrentIndex(1 if m.texture_vertical else 0)
         self.cb_tex.setCurrentIndex(max(0, self.cb_tex.findData(m.texture)))
         self._loading = False
@@ -194,6 +196,7 @@ class MaterialsDialog(QDialog):
         m.width, m.height = self.sp_w.value(), self.sp_h.value()
         m.margin, m.gap, m.tool_diameter = self.sp_margin.value(), self.sp_gap.value(), self.sp_tool.value()
         m.count = self.sp_count.value()
+        m.thickness = self.sp_thick.value()
         m.texture_vertical = self.cb_dir.currentIndex() == 1
         m.texture = self.cb_tex.currentData()
         self._refresh_preview()

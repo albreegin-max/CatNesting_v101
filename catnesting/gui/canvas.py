@@ -109,6 +109,15 @@ def part_paths(part: Part):
             sub = QPainterPath()
             _poly_path(sub, _rdp(np.array(pts), 0.08, closed), closed)
             extras.addPath(sub)
+    for segs, closed, _layer in getattr(part, "drills", []):         # сверловка — тонкий рисунок на детали
+        pts = []
+        for s in segs:
+            f = s.flatten(0.15)
+            pts.extend(f if not pts else f[1:])
+        if len(pts) >= 2:
+            sub = QPainterPath()
+            _poly_path(sub, _rdp(np.array(pts), 0.08, closed), closed)
+            extras.addPath(sub)
     _QCACHE[id(part)] = (part, outline, extras)
     return outline, extras
 

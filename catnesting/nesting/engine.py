@@ -684,6 +684,151 @@ def nest_kits(entries, settings: SheetSettings, kits: int = 0, progress=None, ca
     return res, best_k
 
 
+def nest_autofill(entries, settings: SheetSettings, progress=None, cancel=None, fixed=None, locked=None, blocks=None,
+                  parts_share: float = 0.0, kits_only: bool = False):
+    """Автоподбор количества.
+
+    Два независимых уровня:
+      1) блоки-комплекты (blocks = {имя: {"kits": n, "auto": bool}}, членство — по g.block): у блока с auto число
+         комплектов подбирается так, чтобы заполнить лист(ы); количество деталей в комплекте (g.qty) не меняется;
+      2) отдельные детали с флагом auto: подбираются ПОСЛЕ блоков и добирают оставшееся место.
+    Остальное раскладывается в заданном количестве. Лимит — settings.count листов (если 0 — один лист).
+    parts_share — доля листов (0..0.9), которую блоки не занимают: резерв под отдельные детали с «Авто».
+    kits_only — только подобрать число комплектов (без чистовой раскладки): возвращает (None, {блок: n}).
+    Возвращает (варианты, {индекс позиции: количество}); у вариантов есть .auto_info."""
+    import copy
+    base = list(entries)
+    blocks = {k: dict(v) for k, v in (blocks or {}).items()}
+
+    def bname(g):
+        return g.block if getattr(g, "block", "") in blocks else ""
+
+    autos = [i for i, g in enumerate(base) if g.enabled and g.auto and not bname(g)]
+    abl = [n for n, b in blocks.items() if b.get("auto") and any(g.enabled and bname(g) == n for g in base)]
+    limit = settings.count if settings.count > 0 else 1
+    limit_given = settings.count > 0
+    scout = dataclasses_replace(settings, count=limit, variants=1, workers=1,
+                                resolution=max(settings.resolution, 6.0))
+
+    def report(f, msg):
+        if progress is not None:
+            progress(f, msg)
+
+    st = {"c": {i: 0 for i in autos},
+          "k": {n: (0 if n in abl else max(0, int(b.get("kits", 1)))) for n, b in blocks.items()}}
+
+    def groups_with(s):
+        out = []
+        for i, g in enumerate(base):
+            c = copy.copy(g)
+            if i in s["c"]:
+                c.qty = s["c"][i]
+            elif bname(g):
+                c.qty = g.qty * s["k"][g.block]
+            out.append(c)
+        return out
+
+    def build(which, keys, n, s0):
+        d = dict(s0[which])
+        for k in keys:
+            d[k] = 0
+        for j in range(n):
+            d[keys[j % len(keys)]] += 1
+        return {**s0, which: d}
+
+    def fits(s):
+        r = nest(groups_with(s), scout, None, cancel, fixed, locked)[0]
+        return not r.unplaced and len([sh for sh in r.sheets if sh.placed]) <= limit
+
+    probes = [0]
+
+    def probe(s, label):
+        if cancel is not None and cancel():
+            raise InterruptedError
+        probes[0] += 1
+        report(min(0.55, 0.05 + 0.03 * probes[0]), f"Автоподбор количества: {label}")
+        return fits(s)
+
+    def phase(which, keys, unit_area, name_of, cap=None):
+        nonlocal st
+        if not keys:
+            return
+        usable = settings.usable_w * settings.usable_h
+        zero = build(which, keys, 0, st)
+        fixed_area = sum(g.sample.area * g.qty for g in groups_with(zero) if g.enabled)
+        round_area = sum(unit_area(k) for k in keys)
+        free = max(0.0, limit * usable * 0.97 - fixed_area)
+        if cap is not None:
+            free = max(0.0, min(free, cap - fixed_area))
+        hi = max(int(free / max(round_area / len(keys), 1.0)) + len(keys), 1)
+        lo = 0
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if probe(build(which, keys, mid, st), f"пробую {mid} шт."):
+                lo = mid
+            else:
+                hi = mid - 1
+        cur = build(which, keys, lo, st)
+        grown, tail = True, 0
+        while grown and tail < 3 * len(keys) + 3:        # поштучный добор: что ещё влезает
+            grown = False
+            for k in keys:
+                tail += 1
+                trial = {**cur, which: dict(cur[which])}
+                trial[which][k] += 1
+                if cap is not None and sum(g.sample.area * g.qty for g in groups_with(trial) if g.enabled) > cap:
+                    continue
+                if probe(trial, f"добираю «{name_of(k)}»"):
+                    cur = trial
+                    grown = True
+        st = cur
+
+    def block_area(n):
+        return sum(g.sample.area * g.qty for g in base if g.enabled and bname(g) == n)
+
+    cap = limit * settings.usable_w * settings.usable_h * 0.97 * (1 - min(max(parts_share, 0.0), 0.9)) \
+        if (autos and parts_share > 0) else None
+    phase("k", abl, block_area, lambda n: n, cap)
+    if kits_only:
+        return None, {n: st["k"][n] for n in abl}
+    phase("c", autos, lambda i: base[i].sample.area, lambda i: base[i].name)
+
+    for attempt in range(10):
+        final = groups_with(st)
+        res = nest(final, dataclasses_replace(settings, count=limit) if (abl or autos) else settings,
+                   (lambda f, m: progress(0.55 + 0.45 * f, m)) if progress else None, cancel, fixed, locked)
+        # чистовой расчёт точнее пробных — но может иначе уложить; лишние штуки/комплекты убираем
+        cut = False
+        cut_blocks = set()
+        for g, n, _why in res[0].unplaced:
+            i = next((k for k, b in enumerate(final) if b.parts is g.parts), None)
+            if i is None:
+                continue
+            if i in st["c"] and st["c"][i] > 0:
+                st["c"][i] = max(0, st["c"][i] - n)
+                cut = True
+            elif bname(base[i]) in abl and base[i].block not in cut_blocks and st["k"][base[i].block] > 0:
+                st["k"][base[i].block] -= 1
+                cut_blocks.add(base[i].block)
+                cut = True
+        if not cut:
+            break
+    for r in res:                                        # вернуть ссылки на исходные позиции
+        for sh in r.sheets:
+            for p in sh.placed:
+                p.group = base[p.group_index]
+        r.unplaced = [(base[next(i for i, b in enumerate(base) if b.parts is g.parts)], n, why)
+                      for g, n, why in r.unplaced]
+    for i, q in st["c"].items():
+        base[i].qty = q
+    info = {"counts": {base[i].name: q for i, q in st["c"].items()},
+            "kits": {n: st["k"][n] for n in abl},
+            "limit": limit, "limit_given": limit_given, "probes": probes[0]}
+    for r in res:
+        r.auto_info = info
+    return res, dict(st["c"])
+
+
 def dataclasses_replace(s, **kw):
     import dataclasses
     return dataclasses.replace(s, **kw)

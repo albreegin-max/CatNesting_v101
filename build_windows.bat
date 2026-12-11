@@ -6,7 +6,7 @@ python -m pip install --upgrade pip
 pip install -r requirements.txt
 python -m pytest -q tests || goto :error
 python tools\make_samples.py
-pyinstaller --noconfirm --windowed --name CatNesting --icon assets\CatNesting.ico main.py
+pyinstaller --noconfirm --windowed --name CatNesting --icon assets\CatNesting.ico --collect-submodules reportlab main.py
 echo.
 echo Готово: dist\CatNesting\CatNesting.exe
 goto :eof

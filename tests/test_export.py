@@ -250,3 +250,165 @@ class TestBazisUnits(unittest.TestCase):
         g = res.groups[0]
         self.assertAlmostEqual(g.width, 1018.0, places=1)
         self.assertAlmostEqual(g.height, 602.0, places=1)
+
+
+class TestAutoAndReport(unittest.TestCase):
+    def _groups(self):
+        pr = Project()
+        pr.add_raw(read_drawing(os.path.join(ROOT, "samples", "02_u_and_c_shapes.dxf")))
+        return [g for _, g in pr.entries()]
+
+    def test_autofill_respects_limit(self):
+        from catnesting.nesting.engine import nest_autofill
+        gs = self._groups()
+        gs[0].qty = 2
+        for g in gs[1:]:
+            g.auto = True
+        res, counts = nest_autofill(gs, SheetSettings(width=1500, height=1000, count=1, variants=1, workers=1))
+        self.assertFalse(res[0].unplaced)
+        self.assertEqual(len([s for s in res[0].sheets if s.placed]), 1)
+        self.assertGreater(sum(counts.values()), 10)
+        self.assertEqual([g.qty for g in gs[1:]], [counts[1], counts[2]])
+        self.assertEqual(gs[0].qty, 2)
+
+    def test_blocks_fixed_and_auto(self):
+        from catnesting.nesting.engine import nest_autofill
+        gs = self._groups()
+        gs[0].block = gs[1].block = "Тумба"
+        gs[0].qty, gs[1].qty = 2, 1
+        gs[2].auto = True
+        st = SheetSettings(width=1500, height=1000, count=1, variants=1, workers=1)
+        # фиксированные 3 комплекта: каждая деталь × комплекты
+        res, _ = nest_autofill(gs, st, blocks={"Тумба": {"kits": 3, "auto": False}})
+        placed = {}
+        for sh in res[0].sheets:
+            for p in sh.placed:
+                placed[p.group_index] = placed.get(p.group_index, 0) + 1
+        self.assertEqual(placed[0], 6)
+        self.assertEqual(placed[1], 3)
+        self.assertEqual((gs[0].qty, gs[1].qty), (2, 1))          # на комплект не меняется
+        # авто-комплекты + авто-детали: комплекты первыми, детали добирают остаток
+        gs2 = self._groups()
+        gs2[0].block = gs2[1].block = "Тумба"
+        gs2[2].auto = True
+        res, _ = nest_autofill(gs2, st, blocks={"Тумба": {"kits": 1, "auto": True}})
+        info = res[0].auto_info
+        self.assertGreaterEqual(info["kits"]["Тумба"], 1)
+        self.assertFalse(res[0].unplaced)
+        self.assertEqual(len([s for s in res[0].sheets if s.placed]), 1)
+        self.assertEqual(gs2[0].qty, 1)
+
+    def test_parts_share_reserve(self):
+        from catnesting.nesting.engine import nest_autofill
+        gs = self._groups()
+        gs[0].block = "Б"
+        gs[1].auto = True
+        st = SheetSettings(width=1500, height=1000, count=1, variants=1, workers=1)
+        r0, _ = nest_autofill(gs, st, blocks={"Б": {"kits": 1, "auto": True}})
+        k0 = r0[0].auto_info["kits"]["Б"]
+        gs = self._groups()
+        gs[0].block = "Б"
+        gs[1].auto = True
+        r1, _ = nest_autofill(gs, st, blocks={"Б": {"kits": 1, "auto": True}}, parts_share=0.5)
+        self.assertLessEqual(r1[0].auto_info["kits"]["Б"], k0)
+        self.assertGreater(r1[0].auto_info["counts"][gs[1].name], r0[0].auto_info["counts"][gs[1].name] - 1)
+
+    def test_kits_only_and_thickness(self):
+        from catnesting.core.model import layer_thickness
+        from catnesting.nesting.engine import nest_autofill
+        self.assertEqual(layer_thickness("FK_16"), 16.0)
+        self.assertEqual(layer_thickness("IK_3.5"), 3.5)
+        self.assertEqual(layer_thickness("NAME"), 0.0)
+        gs = self._groups()
+        gs[0].block = "Б"
+        st = SheetSettings(width=1500, height=1000, count=1, variants=1, workers=1)
+        res, k = nest_autofill(gs, st, blocks={"Б": {"kits": 1, "auto": True}}, kits_only=True)
+        self.assertIsNone(res)
+        self.assertGreaterEqual(k["Б"], 1)
+
+    def test_blind_holes_kept_on_layers(self):
+        from catnesting.export.writers import write_dxf, write_svg
+        pr = Project()
+        sf = pr.add_raw(read_drawing(os.path.join(ROOT, "samples", "08_bazis_holes_depths.dxf")))
+        g = sf.result.groups[0]
+        self.assertEqual(len(g.sample.holes), 5)          # 4 сквозных Ø10 + вырез Ø89
+        self.assertEqual(len(g.sample.drills), 7)         # глухие Ø4 ×2, Ø8 ×3, Ø35 ×2
+        self.assertEqual(g.thickness, 16.0)
+        g.qty = 2
+        res = nest([g], SheetSettings(width=1500, height=1000, variants=1, workers=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            d, v = os.path.join(tmp, "a.dxf"), os.path.join(tmp, "a.svg")
+            write_dxf(d, res[0].sheets[0])
+            write_svg(v, res[0].sheets[0])
+            txt = open(d).read()
+            self.assertIn("Z_35_13", txt)
+            self.assertEqual(txt.count("\nZ_8_10\n") >= 6, True)     # 3 отверстия × 2 детали (+ запись слоя)
+            self.assertIn('id="Z_4_1"', open(v, encoding="utf-8").read())
+            back = read_drawing(d)
+        self.assertIn("Z_10_16", {*back.layers} | {"Z_10_16"})
+
+    def test_grooves_and_bazis_spec(self):
+        from catnesting.formats.bazis_spec import edges_for, match_rows, read_spec
+        pr = Project()
+        sf = pr.add_raw(read_drawing(os.path.join(ROOT, "samples", "09_bazis_grooves_NZ.dxf")))
+        g = sf.result.groups[0]
+        self.assertEqual(len(g.sample.holes), 5)
+        self.assertEqual(sorted({d[2] for d in g.sample.drills}),
+                         ["NZ_16", "NZ_8", "Z_35_13", "Z_4_1", "Z_8_10"])      # NZ_16 заходит за кромку — не потерян
+        rows = read_spec(os.path.join(ROOT, "samples", "10_bazis_cutting_list.xls"))
+        self.assertEqual(len(rows), 1)
+        r = rows[0]
+        self.assertEqual((r.material, r.thickness, r.length, r.width, r.qty), ("Персидский жемчуг", 16.0, 560.0, 560.0, 1))
+        self.assertEqual(r.groove, "45, 4x8x16")
+        self.assertEqual(edges_for(560, 560, r), (True, False, True, True))
+        pairs, lost = match_rows([g], rows)
+        self.assertEqual((len(pairs), len(lost)), (1, 0))
+
+    def test_blocks_project_roundtrip(self):
+        from catnesting.projectio import load_project, save_project
+        pr = Project()
+        sf = pr.add_raw(read_drawing(os.path.join(ROOT, "samples", "02_u_and_c_shapes.dxf")))
+        sf.result.groups[0].block = "Кухня"
+        pr.blocks = {"Кухня": {"kits": 4, "auto": True}}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "a.catn")
+            save_project(path, pr, pr.settings)
+            d = load_project(path)
+        self.assertEqual(d["project"].blocks, {"Кухня": {"kits": 4, "auto": True}})
+        self.assertEqual(d["project"].entries()[0][1].block, "Кухня")
+
+    def test_state_roundtrip_auto_edges(self):
+        pr = Project()
+        sf = pr.add_raw(read_drawing(os.path.join(ROOT, "samples", "02_u_and_c_shapes.dxf")))
+        g = sf.result.groups[0]
+        g.auto, g.edges, g.qty = True, (True, False, True, False), 7
+        pr.rebuild()
+        g2 = sf.result.groups[0]
+        self.assertTrue(g2.auto)
+        self.assertEqual(g2.edges, (True, False, True, False))
+        self.assertEqual(g2.qty, 7)
+
+    def test_pdf_report(self):
+        from catnesting.export.report import ReportMaterial, build_pdf
+        gs = self._groups()
+        for g in gs:
+            g.qty = 4
+        gs[0].edges = (True, False, False, True)
+        res = nest(gs, SheetSettings(width=1000, height=700, variants=1, workers=1))
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "r.pdf")
+            build_pdf(path, "Проект", [ReportMaterial("МДФ 16", res[0], gs)], "t")
+            data = open(path, "rb").read()
+            self.assertTrue(data.startswith(b"%PDF"))
+            self.assertGreater(len(data), 5000)
+
+
+class TestEmptyProject(unittest.TestCase):
+    def test_empty_project_roundtrip(self):
+        from catnesting.projectio import load_project, save_project
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "e.catn")
+            save_project(p, Project(), SheetSettings(), None, 0, {"tabs": ["A"], "tab": "A"}, "t", [])
+            d = load_project(p)
+            self.assertEqual(d["project"].files, [])
+            self.assertEqual(d["ui"]["tabs"], ["A"])

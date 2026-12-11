@@ -211,3 +211,71 @@ EN.update({
     "Новая вкладка: ещё один материал со своим листом и своим списком деталей":
         "New tab: another material with its own sheet and parts list",
 })
+
+EN.update({
+    "Авто": "Auto", "авто": "auto", "Автоподбор": "Auto-fill", "Кромка": "Edge banding",
+    "сверху": "top", "снизу": "bottom", "слева": "left", "справа": "right", "Снять кромку": "Clear edges",
+    "Кромка обновлена (видна на картах в PDF-отчёте).": "Edges updated (shown on the PDF cutting maps).",
+    "Новый проект": "New project", "Закрыть проект": "Close project", "Открыть проект…": "Open project…",
+    "Без проекта": "No project", "Создать проект": "Create project", "Изменить…": "Change…",
+    "Папка проектов": "Projects folder", "Папка проектов…": "Projects folder…",
+    "Название проекта:": "Project name:", "Проект ещё не сохранён": "Project is not saved yet",
+    "Назовите проект — файл проекта создастся сам в папке проектов.":
+        "Name the project — its file will be created in the projects folder.",
+    "есть несохранённые изменения. Сохранить проект?": "has unsaved changes. Save the project?",
+    "Сохранить": "Save", "Не сохранять": "Don't save", "Выход": "Exit",
+    "Ядерная кнопка": "Nuclear button", "Ядерная кнопка: стереть весь проект…": "Nuclear button: erase whole project…",
+    "Стереть весь проект?": "Erase the whole project?",
+    "Файлы, позиции, раскладки и вкладки материалов будут удалены. Файл проекта на диске не изменится, пока вы не сохраните.":
+        "Files, parts, layouts and material tabs will be removed. The project file on disk stays unchanged until you save.",
+    "Да, бабахнуть!": "Yes, blast it!", "Нет, я передумал": "No, I changed my mind", "Бабах! Проект стёрт.": "Boom! Project erased.",
+    "Проект создан": "Project created", "Отчёт PDF": "PDF report",
+    "Не удалось создать файл проекта в папке": "Could not create the project file in",
+    "Проект создан без файла: сохраните его через «Сохранить как…».": "Project created without a file: use Save as….",
+    "Новый проект (Ctrl+N)": "New project (Ctrl+N)",
+})
+
+EN.update({
+    "Отдельные детали": "Standalone parts",
+    "Блок-комплект": "Kit block",
+    "Блок-комплект. Правый клик — переименовать или разобрать.": "Kit block. Right-click to rename or dissolve.",
+    "комплектов: ": "kits: ",
+    "компл.": "kits",
+    "Автоподбор числа комплектов блока: сколько целых комплектов поместится на листы (лимит листов — справа). "
+    "Блоки подбираются первыми, отдельные детали с «Авто» добирают остаток.":
+        "Auto kit count: how many whole kits fit the sheets (sheet limit is on the right). "
+        "Blocks are filled first, standalone Auto parts fill the remainder.",
+    "Деталей этой позиции в ОДНОМ комплекте блока": "Pieces of this part in ONE kit of the block",
+    "Название блока (выберите существующий или введите новое):": "Block name (pick an existing one or type a new one):",
+    "Блок с таким названием уже есть в материале": "A block with this name already exists in material",
+    "Выберите другое название.": "Choose another name.",
+    "В блок-комплект: галочка откроет окно с названием блока": "Add to kit block: ticking opens the block-name dialog",
+    "Переименовать блок": "Rename block",
+    "Новое название:": "New name:",
+    "Блок с таким названием уже есть.": "A block with this name already exists.",
+    "Переименовать блок…": "Rename block…",
+    "Разобрать блок (детали станут отдельными)": "Dissolve block (parts become standalone)",
+    "Собрать в блок-комплект…": "Group into kit block…",
+    "Убрать из блока": "Remove from block",
+})
+
+EN.update({
+    "также": "also",
+    "резерв для отдельных деталей: ": "reserve for standalone parts: ",
+    "Автоподбор блоков не займёт эту долю листов — её добирают отдельные детали с «Авто». 0 — блоки берут всё, что поместится.":
+        "Auto-kit blocks will not take this share of the sheets — standalone Auto parts fill it. 0 — blocks take all that fits.",
+    "Материал по толщине слоя": "Material by layer thickness",
+    "Толщина, мм (0 — не задана)": "Thickness, mm (0 — not set)",
+})
+
+EN.update({
+    "Сначала добавьте чертежи деталей (DXF) — спецификация применяется к ним.": "Add part drawings (DXF) first — the spec is applied to them.",
+    "Создан материал": "Material created",
+    "размер листа поправьте в «Материалы»": "adjust the sheet size in Materials",
+    "Нет чертежа с такими размерами": "No drawing with these dimensions",
+    "Пазы по спецификации (в DXF — слои NZ_…)": "Grooves per spec (in DXF — NZ_… layers)",
+    "Кромка: L1 — нижняя/левая, L2 — верхняя/правая сторона по длине; W1 — левая/нижняя, W2 — правая/верхняя по ширине. "
+    "Если стороны перепутаны — поправьте правым кликом по детали → «Кромка».":
+        "Edging: L1 — bottom/left, L2 — top/right along the length; W1 — left/bottom, W2 — right/top along the width. "
+        "If sides are swapped, fix via right-click → Edging.",
+})

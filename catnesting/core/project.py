@@ -41,6 +41,18 @@ class SheetSettings:
         return self.height - 2 * self.margin
 
 
+def apply_state(g: PartGroup, st) -> None:
+    """Восстанавливает сохранённые настройки позиции (старые проекты хранили только 4 значения)."""
+    g.qty, g.enabled, g.rotation, g.grain = st[:4]
+    if len(st) > 4:
+        g.auto = bool(st[4])
+    if len(st) > 5:
+        e = str(st[5]).ljust(4, "0")[:4]
+        g.edges = tuple(c == "1" for c in e)
+    if len(st) > 6:
+        g.block = str(st[6] or "")
+
+
 class SourceFile:
     def __init__(self, raw: RawDrawing, layers: set | None):
         self.raw = raw
@@ -57,7 +69,8 @@ class SourceFile:
     def capture(self):
         if self.result:
             for g in self.result.groups:
-                self.state[g.sample.signature()] = (g.qty, g.enabled, g.rotation, g.grain)
+                self.state[g.sample.signature()] = (g.qty, g.enabled, g.rotation, g.grain, g.auto,
+                                                    "".join("1" if e else "0" for e in g.edges), g.block)
                 self.mats[g.sample.signature()] = g.material
 
 
@@ -67,6 +80,8 @@ class Project:
         self.settings = SheetSettings()
         self.options = ImportOptions()
         self.default_material = ""    # материал для новых деталей
+        self.parts_share = 0          # % листа, резервируемый для отдельных деталей при автоподборе комплектов
+        self.blocks: dict = {}        # имя блока -> {"kits": число комплектов, "auto": подбирать число комплектов}
 
     # ---------------------------------------------------------------- файлы
     def add_raw(self, raw: RawDrawing, layers: set | None = None) -> SourceFile:
@@ -84,7 +99,7 @@ class Project:
             if sig in sf.removed:
                 continue
             if sig in sf.state:
-                g.qty, g.enabled, g.rotation, g.grain = sf.state[sig]
+                apply_state(g, sf.state[sig])
             g.source = sf.name
             g.material = sf.mats.get(sig) or self.default_material
             groups.append(g)

@@ -182,6 +182,11 @@ def build_parts(raw: RawDrawing, opts: ImportOptions | None = None) -> ImportRes
     if opts.layers is not None:
         paths = [p for p in paths if p.layer in opts.layers]
     warnings = list(raw.warnings)
+    from .model import blind_layers
+    blind = blind_layers(raw.layers)
+    blind_paths = [p for p in paths if p.layer in blind]
+    if blind_paths:
+        paths = [p for p in paths if p.layer not in blind]
 
     loops, dangling, branches, tiny, dups = build_loops(paths, opts)
     dropped = 0
@@ -242,6 +247,23 @@ def build_parts(raw: RawDrawing, opts: ImportOptions | None = None) -> ImportRes
                 owner.extras.append((d.segments, False))
                 kept_dangling += 1
         dangling = rest
+
+    # глухое сверление и пазы: не режутся, но сохраняются на детали со своим слоем (глубина — в имени слоя)
+    if blind_paths:
+        kept = 0
+        for bp in blind_paths:
+            pts = np.vstack([s.flatten(opts.flatten_tol) for s in bp.segments])
+            sample = pts[np.linspace(0, len(pts) - 1, min(5, len(pts))).astype(int)]
+            owner = None
+            for part in parts:                         # паз может заходить за кромку детали — достаточно одной точки внутри
+                if any(point_in_poly(q, part.outer.polygon) for q in sample):
+                    if owner is None or part.outer.area < owner.outer.area:
+                        owner = part
+            if owner is not None:
+                owner.drills.append((bp.segments, bp.closed, bp.layer))
+                kept += 1
+        warnings.append(f"Глухое сверление/пазы сохранены на деталях: {kept} из {len(blind_paths)} "
+                        f"(слои {', '.join(sorted(blind))}); в раскладке не режутся, в DXF/SVG уходят на своих слоях.")
 
     # подозрение на рамку листа
     if not opts.drop_container:
