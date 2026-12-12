@@ -10,22 +10,24 @@ from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen, QPixmap
 
 DARK = {
-    "bg": "#14141a", "side": "#0d0d11", "card": "#1f2028", "card2": "#292a34",
-    "border": "rgba(255,255,255,26)",
-    "text": "#f2f2f5", "sub": "#a0a1ad", "hover": "rgba(255,255,255,24)", "press": "rgba(255,255,255,40)",
-    "sel": "#33422a", "accent": "#8be04a", "accent2": "#a6ee6c", "onacc": "#10140a",
-    "canvas": (22, 22, 27), "tip": "#242428", "ok": "#7bd88f", "bad": "#ff6b61",
+    "bg": "#181a1f", "side": "#131519", "card": "#212329", "card2": "#2b2e35",
+    "border": "rgba(255,255,255,20)",
+    "text": "#cfd2d9", "sub": "#8a8f9b", "hover": "rgba(255,255,255,18)", "press": "rgba(255,255,255,32)",
+    "sel": "#303b2c", "accent": "#7da95a", "accent2": "#8db96a", "onacc": "#10140c",
+    "canvas": (26, 28, 33), "tip": "#25272d", "ok": "#7fbf8c", "bad": "#d9776e",
 }
 LIGHT = {
-    "bg": "#f2f2f7", "side": "#e4e4ea", "card": "#ffffff", "card2": "#ebebf1",
-    "border": "rgba(0,0,0,30)",
-    "text": "#141416", "sub": "#5e5e68", "hover": "rgba(0,0,0,16)", "press": "rgba(0,0,0,28)",
-    "sel": "#dcf0c8", "accent": "#7ccf3d", "accent2": "#92dc58", "onacc": "#0f1a06",
+    "bg": "#eff0f3", "side": "#e1e3e8", "card": "#fafbfc", "card2": "#e8eaee",
+    "border": "rgba(0,0,0,26)",
+    "text": "#23262c", "sub": "#666b76", "hover": "rgba(0,0,0,14)", "press": "rgba(0,0,0,24)",
+    "sel": "#dfe9d3", "accent": "#7aa65a", "accent2": "#8bb46b", "onacc": "#10160a",
     "canvas": (226, 228, 235), "tip": "#fafafc", "ok": "#1e8e56", "bad": "#d63e33",
 }
 
+TECH_FONT = ""     # чертёжный шрифт для номеров на холсте (ISOCPEUR / GOST type A / Bahnschrift, если установлены)
+
 QSS = """
-* { font-family: "Segoe UI", "Noto Sans", sans-serif; font-size: 13px; }
+* { font-family: "@font", "Segoe UI", "Noto Sans", sans-serif; font-size: 13px; }
 QMainWindow, QDialog { background: @bg; }
 QWidget { color: @text; }
 QSplitter::handle { background: transparent; }
@@ -33,8 +35,8 @@ QLabel { background: transparent; }
 
 QToolBar#SideBar { background: @side; border: none; padding: 10px 10px; spacing: 4px; }
 QToolBar#SideBar::separator { background: transparent; height: 8px; }
-QToolBar#SideBar QLabel#Brand { font-size: 17px; font-weight: 700; padding-left: 6px; }
-QToolBar#SideBar QLabel#Head { color: @sub; font-size: 11px; font-weight: 700; padding: 10px 0 0 6px; }
+QToolBar#SideBar QLabel#Brand { font-size: 17px; font-weight: 600; padding-left: 6px; }
+QToolBar#SideBar QLabel#Head { color: @sub; font-size: 11px; font-weight: 600; padding: 10px 0 0 6px; }
 QToolBar#SideBar QToolButton { background: @card; border: none; border-radius: 12px; padding: 8px 4px;
     font-weight: 600; color: @text; }
 QToolBar#SideBar QToolButton:hover { background: @card2; }
@@ -62,14 +64,25 @@ QTabBar::tab { background: @card2; color: @text; border: none; border-radius: 11
 QTabBar::tab:selected { background: @accent; color: @onacc; }
 QTabBar::tab:hover:!selected { background: @hover; }
 QTabBar#ProjTabs::tab { background: transparent; border: 1px solid @border; padding: 4px 6px 4px 12px; margin: 2px 3px 0 3px;
-    font-weight: 700; }
+    font-weight: 600; }
 QTabBar#ProjTabs::tab:selected { background: @card; border: 1px solid @accent; color: @text; }
 QTabBar#ProjTabs::tab:hover:!selected { background: @hover; }
+QToolButton#SectionHead { background: transparent; border: none; border-bottom: 1px solid @border; border-radius: 0;
+    padding: 5px 2px; text-align: left; font-weight: 600; color: @text; }
+QToolButton#SectionHead:hover { color: @accent; }
+QToolButton#ModeBtn, QToolButton#ModeBtn:checked { background: transparent; border: 1px solid @border; padding: 4px 14px;
+    font-weight: 600; color: @sub; }
+QToolButton#ModeBtn:checked { background: @accent; color: @onacc; border: 1px solid @accent; }
+QToolButton#ModeBtn:hover:!checked { background: @hover; color: @text; }
+QTabBar#MainTabs::tab { background: transparent; border: none; border-bottom: 2px solid transparent; padding: 5px 18px;
+    margin: 0 4px; font-weight: 600; font-size: 14px; color: @sub; }
+QTabBar#MainTabs::tab:selected { border-bottom: 2px solid @accent; color: @text; }
+QTabBar#MainTabs::tab:hover:!selected { color: @text; }
 QTabBar QToolButton#TabClose { background: transparent; border: none; border-radius: 8px; padding: 0 5px; font-size: 11px;
-    font-weight: 700; color: @sub; }
+    font-weight: 600; color: @sub; }
 QTabBar QToolButton#TabClose:hover { background: @press; color: @text; }
 QToolButton#TabAdd { background: @card2; border: none; border-radius: 11px; padding: 3px 11px; margin-top: 3px;
-    font-size: 16px; font-weight: 800; }
+    font-size: 16px; font-weight: 600; }
 QToolButton#TabAdd:hover { background: @accent; color: @onacc; }
 QMenu { background: @card; border: 1px solid @border; border-radius: 12px; padding: 6px; }
 QMenu::item { padding: 7px 26px 7px 14px; border-radius: 8px; }
@@ -83,7 +96,7 @@ QPushButton { background: @card2; border: none; border-radius: 12px; padding: 9p
 QPushButton:hover { background: @hover; }
 QPushButton:pressed { background: @press; }
 QPushButton:disabled { color: @sub; }
-QPushButton#RunButton { border: none; color: @onacc; font-size: 16px; font-weight: 800; border-radius: 16px;
+QPushButton#RunButton { border: none; color: @onacc; font-size: 16px; font-weight: 600; border-radius: 16px;
     background: @accent; }
 QPushButton#RunButton:hover { background: @accent2; }
 QPushButton#RunButton:disabled { background: @card2; color: @sub; }
@@ -221,7 +234,12 @@ def apply_theme(app, mode: str = "auto") -> dict:
     light = system_is_light() if mode == "auto" else mode == "light"
     t = LIGHT if light else DARK
     app.setStyle("Fusion")
-    app.setFont(QFont("Segoe UI", 10))
+    global TECH_FONT
+    from PySide6.QtGui import QFontDatabase
+    have = set(QFontDatabase.families())
+    ui_font = next((f for f in ("Bahnschrift", "Segoe UI", "Noto Sans") if f in have), "Segoe UI")
+    TECH_FONT = next((f for f in ("ISOCPEUR", "GOST type A", "GOST Common", "Bahnschrift", "Consolas") if f in have), "")
+    app.setFont(QFont(ui_font, 10))
 
     pal = QPalette()
     c = QColor
@@ -240,7 +258,7 @@ def apply_theme(app, mode: str = "auto") -> dict:
     app.setPalette(pal)
 
     tag = "light" if light else "dark"
-    qss = QSS.replace("@checkicon", _check_icon(t["onacc"], tag))
+    qss = QSS.replace("@font", ui_font).replace("@checkicon", _check_icon(t["onacc"], tag))
     qss = qss.replace("@arrowdown", _arrow_icon(t["sub"], False, tag)).replace("@arrowup", _arrow_icon(t["sub"], True, tag))
     for k in sorted(t, key=len, reverse=True):      # сначала длинные имена: @card2 раньше @card
         if isinstance(t[k], str):

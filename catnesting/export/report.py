@@ -10,12 +10,14 @@ from reportlab.pdfgen.canvas import FILL_EVEN_ODD
 
 from ..core.geometry import apply_mat
 
-ACCENT = (0.486, 0.812, 0.239)      # зелёный как в программе
-DARK = (0.10, 0.11, 0.14)
-GREY = (0.42, 0.43, 0.48)
-EDGE = (0.80, 0.22, 0.18)           # цвет полоски кромки
-PALETTE = [(0.72, 0.89, 0.55), (0.98, 0.84, 0.45), (0.58, 0.82, 0.92), (0.95, 0.66, 0.66), (0.78, 0.70, 0.93),
-           (0.60, 0.90, 0.78), (0.99, 0.75, 0.52), (0.84, 0.88, 0.50)]
+ACCENT = (0.43, 0.60, 0.31)         # приглушённый зелёный — только тонкие акценты
+DARK = (0.13, 0.14, 0.17)
+GREY = (0.45, 0.46, 0.50)
+LIGHT = (0.80, 0.81, 0.83)
+EDGE = (0.72, 0.27, 0.22)           # цвет линии кромки
+# цвета штриховки деталей — приглушённые, различаются направлением линий и лёгким оттенком
+PALETTE = [(0.42, 0.55, 0.38), (0.62, 0.52, 0.30), (0.34, 0.50, 0.62), (0.62, 0.40, 0.40), (0.50, 0.44, 0.62),
+           (0.34, 0.55, 0.52), (0.62, 0.46, 0.34), (0.52, 0.55, 0.32)]
 EDGE_NAMES = ("верх", "низ", "лево", "право")
 
 PAGE_W, PAGE_H = 842.0, 595.0       # A4 альбомная, pt
@@ -42,6 +44,22 @@ def _font_candidates():
         ("/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
          "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"),
     ]
+
+
+def tech_font() -> str:
+    """Чертёжный шрифт для номеров на карте (ISOCPEUR / GOST type A, если установлены), иначе обычный."""
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    win = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts")
+    for name in ("isocpeur.ttf", "ISOCPEUR.TTF", "GOST_A.TTF", "gost_a.ttf", "gost-type-a.ttf"):
+        f = os.path.join(win, name)
+        if os.path.exists(f):
+            try:
+                pdfmetrics.registerFont(TTFont("CN-Tech", f))
+                return "CN-Tech"
+            except Exception:  # noqa: BLE001
+                continue
+    return register_fonts()[0]
 
 
 def register_fonts() -> tuple[str, str]:
@@ -72,7 +90,7 @@ class _Doc:
         self.page = 0
         self.sub = ""
 
-    # --- рамка страницы
+    # --- рамка страницы: тонкая рамка чертежа, шапка и штамп (основная надпись) внизу
     def new_page(self, heading: str, sub: str = ""):
         c = self.c
         if self.page:
@@ -80,26 +98,38 @@ class _Doc:
         self.page += 1
         self.sub = sub
         m = 10 * MM
-        c.setLineWidth(2.2)
-        c.setStrokeColorRGB(*ACCENT)
-        c.roundRect(m * 0.55, m * 0.55, PAGE_W - 1.1 * m, PAGE_H - 1.1 * m, 12, stroke=1, fill=0)
-        c.setLineWidth(0.6)
-        c.setStrokeColorRGB(*GREY)
-        c.roundRect(m * 0.8, m * 0.8, PAGE_W - 1.6 * m, PAGE_H - 1.6 * m, 9, stroke=1, fill=0)
+        c.setStrokeColorRGB(*DARK)
+        c.setLineWidth(0.9)
+        c.rect(m * 0.6, m * 0.6, PAGE_W - 1.2 * m, PAGE_H - 1.2 * m, stroke=1, fill=0)
         # шапка
-        c.setFillColorRGB(*ACCENT)
-        c.roundRect(m, PAGE_H - m - 24, PAGE_W - 2 * m, 24, 7, stroke=0, fill=1)
         c.setFillColorRGB(*DARK)
         c.setFont(self.fb, 12.5)
-        c.drawString(m + 10, PAGE_H - m - 16.5, heading)
+        c.drawString(m + 2, PAGE_H - m - 15, heading)
         c.setFont(self.f, 9.5)
-        c.drawRightString(PAGE_W - m - 10, PAGE_H - m - 16, self.title)
-        # подвал
         c.setFillColorRGB(*GREY)
-        c.setFont(self.f, 8)
-        c.drawString(m + 4, m - 2, f"CatNesting {self.version}")
-        c.drawCentredString(PAGE_W / 2, m - 2, sub)
-        c.drawRightString(PAGE_W - m - 4, m - 2, f"Страница {self.page}")
+        c.drawRightString(PAGE_W - m - 2, PAGE_H - m - 15, self.title)
+        c.setStrokeColorRGB(*DARK)
+        c.setLineWidth(0.5)
+        c.line(m * 0.6, PAGE_H - m - 22, PAGE_W - m * 0.6, PAGE_H - m - 22)
+        # штамп
+        x0, x1, y0 = m * 0.6, PAGE_W - m * 0.6, m * 0.6
+        h = 16
+        c.line(x0, y0 + h, x1, y0 + h)
+        cells = [("Проект", self.title, 0.40), ("Раздел", heading, 0.30), ("Дата", datetime.date.today().strftime("%d.%m.%Y"), 0.10),
+                 ("Программа", f"CatNesting {self.version}", 0.12), ("Стр.", str(self.page), 0.08)]
+        cx = x0
+        W = x1 - x0
+        for k, (lab, val, fr) in enumerate(cells):
+            w = W * fr
+            if k:
+                c.line(cx, y0, cx, y0 + h)
+            c.setFillColorRGB(*GREY)
+            c.setFont(self.f, 6)
+            c.drawString(cx + 3, y0 + h - 6.5, lab)
+            c.setFillColorRGB(*DARK)
+            c.setFont(self.f, 8)
+            c.drawString(cx + 3, y0 + 3, self.fit(val, w - 6, 8))
+            cx += w
         c.setFillColorRGB(*DARK)
 
     def text(self, x, y, s, size=9.5, bold=False, color=DARK, align="l"):
@@ -125,8 +155,12 @@ class _Doc:
         w = sum(cw for _h, cw, _a in cols)
 
         def head(y):
-            c.setFillColorRGB(0.90, 0.93, 0.87)
-            c.roundRect(x, y - head_h, w, head_h, 4, stroke=0, fill=1)
+            c.setFillColorRGB(0.93, 0.935, 0.94)
+            c.rect(x, y - head_h, w, head_h, stroke=0, fill=1)
+            c.setStrokeColorRGB(*DARK)
+            c.setLineWidth(0.6)
+            c.line(x, y - head_h, x + w, y - head_h)
+            c.line(x, y, x + w, y)
             cx = x
             for h, cw, al in cols:
                 self.text(cx + (cw - 5 if al == "r" else cw / 2 if al == "c" else 5), y - head_h + 5.5, h, size, True,
@@ -141,17 +175,17 @@ class _Doc:
                     break
                 y = on_break()
                 y = head(y)
-            if k % 2:
-                c.setFillColorRGB(0.965, 0.97, 0.955)
-                c.rect(x, y - row_h, w, row_h, stroke=0, fill=1)
+            c.setStrokeColorRGB(*LIGHT)
+            c.setLineWidth(0.3)
+            c.line(x, y - row_h, x + w, y - row_h)
             cx = x
             for (h, cw, al), val in zip(cols, row):
                 s = self.fit(str(val), cw - 8, size)
                 self.text(cx + (cw - 5 if al == "r" else cw / 2 if al == "c" else 5), y - row_h + 4.5, s, size, align=al)
                 cx += cw
             y -= row_h
-        c.setStrokeColorRGB(*GREY)
-        c.setLineWidth(0.5)
+        c.setStrokeColorRGB(*DARK)
+        c.setLineWidth(0.6)
         c.line(x, y, x + w, y)
         return y
 
@@ -175,14 +209,14 @@ def draw_sheet(doc: _Doc, sheet, x0, y0, w_pt, h_pt):
         return ox + pt[0] * sc, oy + pt[1] * sc
 
     # лист и поле раскладки
-    c.setFillColorRGB(0.975, 0.975, 0.96)
+    c.setFillColorRGB(1, 1, 1)
     c.setStrokeColorRGB(*DARK)
-    c.setLineWidth(1.2)
+    c.setLineWidth(0.9)
     c.rect(ox, oy, sheet.width * sc, sheet.height * sc, stroke=1, fill=1)
     mg = sheet.margin
     if mg > 0:
-        c.setDash(3, 3)
-        c.setLineWidth(0.4)
+        c.setDash(2.5, 2.5)
+        c.setLineWidth(0.3)
         c.setStrokeColorRGB(*GREY)
         c.rect(ox + mg * sc, oy + mg * sc, (sheet.width - 2 * mg) * sc, (sheet.height - 2 * mg) * sc, stroke=1, fill=0)
         c.setDash()
@@ -197,12 +231,36 @@ def draw_sheet(doc: _Doc, sheet, x0, y0, w_pt, h_pt):
             for q in pts[1:]:
                 path.lineTo(*P(q))
             path.close()
-        c.setFillColorRGB(*col)
+        # подложка — едва заметный оттенок, поверх тонкая штриховка (направление чередуется по позициям)
+        c.setFillColorRGB(*[1 - (1 - v) * 0.16 for v in col])
         c.setStrokeColorRGB(*DARK)
-        c.setLineWidth(0.6)
-        c.drawPath(path, stroke=1, fill=1, fillMode=FILL_EVEN_ODD)      # отверстия остаются пустыми
+        c.setLineWidth(0.45)
+        c.drawPath(path, stroke=0, fill=1, fillMode=FILL_EVEN_ODD)
+        c.saveState()
+        c.clipPath(path, stroke=0, fill=0, fillMode=FILL_EVEN_ODD)
+        _hatch(c, p, P, col, p.group_index % 2 == 0)
+        c.restoreState()
+        c.setStrokeColorRGB(*DARK)
+        c.drawPath(path, stroke=1, fill=0, fillMode=FILL_EVEN_ODD)      # отверстия остаются пустыми
         _draw_edges(c, p, P, sc)
-    # номера деталей — поверх всего
+    # сверловка и пазы неполной глубины — тонкая пунктирная линия
+    c.setDash(1.2, 1.2)
+    c.setLineWidth(0.25)
+    c.setStrokeColorRGB(*GREY)
+    for p in sheet.placed:
+        for segs, _closed, _layer in getattr(p.part, "drills", []):
+            for sg in segs:
+                pts = apply_mat(p.matrix, sg.flatten(0.3))
+                if len(pts) < 2:
+                    continue
+                pa = c.beginPath()
+                pa.moveTo(*P(pts[0]))
+                for q in pts[1:]:
+                    pa.lineTo(*P(q))
+                c.drawPath(pa, stroke=1, fill=0)
+    c.setDash()
+    # номера деталей — поверх всего, чертёжным шрифтом
+    tf = tech_font()
     for p in sheet.placed:
         x1, y1, x2, y2 = p.bbox
         wpt, hpt = (x2 - x1) * sc, (y2 - y1) * sc
@@ -211,7 +269,32 @@ def draw_sheet(doc: _Doc, sheet, x0, y0, w_pt, h_pt):
             continue
         size = min(size, 11.0)
         cx, cy = P(((x1 + x2) / 2, (y1 + y2) / 2))
-        doc.text(cx, cy - size * 0.35, p.group.number or p.group_index + 1, size, True, align="c")
+        label = str(p.group.number or p.group_index + 1)
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        tw = stringWidth(label, tf, size)
+        c.setFillColorRGB(1, 1, 1)                               # подложка под номер — читается поверх штриховки
+        c.rect(cx - tw / 2 - 1.5, cy - size * 0.4, tw + 3, size * 0.95, stroke=0, fill=1)
+        c.setFillColorRGB(*DARK)
+        c.setFont(tf, size)
+        c.drawCentredString(cx, cy - size * 0.3, label)
+
+
+def _hatch(c, p, P, col, back: bool):
+    """Тонкая штриховка под 45° внутри габарита детали (контур отсекается clipPath)."""
+    x1, y1, x2, y2 = p.bbox
+    ax, ay = P((x1, y1))
+    bx, by = P((x2, y2))
+    step = 4.2
+    c.setStrokeColorRGB(*col)
+    c.setLineWidth(0.22)
+    w, h = bx - ax, by - ay
+    n = int((w + h) / step) + 2
+    for k in range(n):
+        d = k * step
+        if back:
+            c.line(ax + d, ay, ax + d - h, by)
+        else:
+            c.line(ax + d - h, ay, ax + d, by)
 
 
 def _draw_edges(c, p, P, sc):
@@ -223,7 +306,7 @@ def _draw_edges(c, p, P, sc):
     sides = [((x1, y2), (x2, y2)), ((x1, y1), (x2, y1)), ((x1, y1), (x1, y2)), ((x2, y1), (x2, y2))]
     ctr = apply_mat(p.matrix, [((x1 + x2) / 2, (y1 + y2) / 2)])[0]
     cx, cy = P(ctr)
-    width = max(2.2, 3.0 * sc)
+    width = max(1.4, 2.0 * sc)
     c.setStrokeColorRGB(*EDGE)
     c.setLineWidth(width)
     c.setLineCap(0)

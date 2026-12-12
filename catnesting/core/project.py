@@ -25,11 +25,16 @@ class SheetSettings:
     kit_mode: bool = False       # количество в таблице — деталей в одном комплекте
     kits: int = 0                # число комплектов; 0 — подобрать (по лимиту листов или по плотности)
     workers: int = 0             # процессов для расчёта; 0 — по числу ядер процессора
+    cut_mode: str = "mill"       # mill — фрезерование (по контуру), saw — распил на панельной пиле (гильотина)
+    saw_kerf: float = 4.0        # ширина диска пилы (рез), мм
+    saw_depth: int = 3           # глубина оптимизации распила 1..5
 
     @property
     def eff_gap(self) -> float:
         """Минимальное расстояние между контурами: не меньше зазора и диаметра фрезы, но не менее 1 мм
         (при меньшем зазоре контуры нельзя надёжно развести, а на станке нужен рез)."""
+        if self.cut_mode == "saw":
+            return max(self.saw_kerf, 1.0)
         return max(self.gap, self.tool_diameter, 1.0)
 
     @property
@@ -80,6 +85,9 @@ class Project:
         self.settings = SheetSettings()
         self.options = ImportOptions()
         self.default_material = ""    # материал для новых деталей
+        self.cut_mode = "mill"        # режим раскроя проекта: mill | saw
+        self.saw_kerf = 4.0
+        self.saw_depth = 3
         self.parts_share = 0          # % листа, резервируемый для отдельных деталей при автоподборе комплектов
         self.blocks: dict = {}        # имя блока -> {"kits": число комплектов, "auto": подбирать число комплектов}
 

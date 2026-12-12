@@ -340,7 +340,7 @@ class TestAutoAndReport(unittest.TestCase):
             d, v = os.path.join(tmp, "a.dxf"), os.path.join(tmp, "a.svg")
             write_dxf(d, res[0].sheets[0])
             write_svg(v, res[0].sheets[0])
-            txt = open(d).read()
+            txt = open(d, encoding="utf-8", errors="ignore").read()
             self.assertIn("Z_35_13", txt)
             self.assertEqual(txt.count("\nZ_8_10\n") >= 6, True)     # 3 отверстия × 2 детали (+ запись слоя)
             self.assertIn('id="Z_4_1"', open(v, encoding="utf-8").read())
@@ -348,6 +348,10 @@ class TestAutoAndReport(unittest.TestCase):
         self.assertIn("Z_10_16", {*back.layers} | {"Z_10_16"})
 
     def test_grooves_and_bazis_spec(self):
+        try:
+            import xlrd  # noqa: F401
+        except ImportError:
+            self.skipTest("нет xlrd")
         from catnesting.formats.bazis_spec import edges_for, match_rows, read_spec
         pr = Project()
         sf = pr.add_raw(read_drawing(os.path.join(ROOT, "samples", "09_bazis_grooves_NZ.dxf")))

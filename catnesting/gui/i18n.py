@@ -279,3 +279,12 @@ EN.update({
         "Edging: L1 — bottom/left, L2 — top/right along the length; W1 — left/bottom, W2 — right/top along the width. "
         "If sides are swapped, fix via right-click → Edging.",
 })
+
+EN.update({"В этом материале файлов нет": "No files in this material"})
+
+EN.update({
+    "Снять текстуру со всех деталей (все материалы)": "Clear texture on all parts (all materials)",
+    "Включить текстуру у всех деталей (все материалы)": "Enable texture on all parts (all materials)",
+    "Текстура включена у деталей": "Texture enabled on parts",
+    "Текстура снята с деталей": "Texture cleared on parts",
+})

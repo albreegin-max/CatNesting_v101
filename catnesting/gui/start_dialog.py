@@ -5,6 +5,7 @@ import os
 
 from PySide6.QtWidgets import (QDialog, QFileDialog, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout)
 
+from .. import BRAND, BRAND_CREDIT, BRAND_TAGLINE, __version__
 from .i18n import T
 
 
@@ -13,14 +14,17 @@ class StartDialog(QDialog):
 
     def __init__(self, folder: str, suggested: str, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(T("Новый проект"))
+        self.setWindowTitle(f"{BRAND} — " + T("Новый проект"))
         self.setMinimumWidth(520)
         self.action = "skip"
         self.folder = folder
         lay = QVBoxLayout(self)
         lay.setSpacing(10)
-        t = QLabel("<h2>CatNesting</h2>")
+        t = QLabel(f"<div style='font-size:34px; font-weight:700; letter-spacing:1px'>{BRAND}</div>"
+                   f"<div style='font-size:15px'>{BRAND_TAGLINE}</div>")
         lay.addWidget(t)
+        c = QLabel(f"<span style='color:gray'>v{__version__} · {BRAND_CREDIT}</span>")
+        lay.addWidget(c)
         lay.addWidget(QLabel(T("Назовите проект — файл проекта создастся сам в папке проектов.")))
         self.ed = QLineEdit(suggested)
         self.ed.selectAll()

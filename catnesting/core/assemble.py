@@ -262,8 +262,28 @@ def build_parts(raw: RawDrawing, opts: ImportOptions | None = None) -> ImportRes
             if owner is not None:
                 owner.drills.append((bp.segments, bp.closed, bp.layer))
                 kept += 1
-        warnings.append(f"Глухое сверление/пазы сохранены на деталях: {kept} из {len(blind_paths)} "
-                        f"(слои {', '.join(sorted(blind))}); в раскладке не режутся, в DXF/SVG уходят на своих слоях.")
+        import re as _re
+        notes = []
+        for ln in sorted(blind):
+            m = _re.match(r"(?i)^NZ[_\-\s](\d+(?:[.,]\d+)?)$", ln)
+            if m:
+                bevel = False
+                for bp in blind_paths:
+                    if bp.layer == ln:
+                        pts = np.vstack([sg.flatten(opts.flatten_tol) for sg in bp.segments])
+                        x0, y0, x1, y1 = (min(q.outer.bbox[0] for q in parts), min(q.outer.bbox[1] for q in parts),
+                                          max(q.outer.bbox[2] for q in parts), max(q.outer.bbox[3] for q in parts)) if parts else (0, 0, 0, 0)
+                        straddle = (pts[:, 0].min() < x0 < pts[:, 0].max() or pts[:, 0].min() < x1 < pts[:, 0].max()
+                                    or pts[:, 1].min() < y0 < pts[:, 1].max() or pts[:, 1].min() < y1 < pts[:, 1].max())
+                        bevel = bevel or straddle
+                notes.append(f"{ln} — " + (f"спил/фаска по кромке (глубина {m.group(1)}; обычно 45° V-фрезой)" if bevel
+                                            else f"паз глубиной {m.group(1)} мм"))
+            else:
+                m = _re.match(r"(?i)^Z[_\-\s](\d+(?:[.,]\d+)?)[_\-\s](\d+(?:[.,]\d+)?)$", ln)
+                if m:
+                    notes.append(f"{ln} — сверловка Ø{m.group(1)}, глубина {m.group(2)}")
+        warnings.append(f"Глухое сверление/пазы сохранены на деталях: {kept} из {len(blind_paths)}; в раскладке не режутся, "
+                        f"в DXF/SVG уходят на своих слоях. " + "; ".join(notes) + ".")
 
     # подозрение на рамку листа
     if not opts.drop_container:

@@ -51,6 +51,7 @@ class NestSheet:
     height: float
     margin: float
     placed: list = field(default_factory=list)
+    cuts: list = field(default_factory=list)       # пильный режим: линии резов (x0, y0, x1, y1)
 
     @property
     def used_area(self) -> float:
@@ -579,6 +580,9 @@ def nest(entries: list[PartGroup], settings: SheetSettings, progress=None, cance
     entries — позиции (PartGroup); индекс в списке = номер позиции на чертеже.
     Позиции с qty=0 или enabled=False пропускаются.
     """
+    if getattr(settings, "cut_mode", "mill") == "saw":          # раскрой под пилу: гильотинный алгоритм
+        from .saw import saw_nest
+        return saw_nest(entries, settings, progress, cancel, fixed, locked)
     groups = list(entries)
     active = [i for i, g in enumerate(groups) if g.enabled and g.qty > 0]
     strategies = _strategies([groups[i] for i in active], settings.variants)
